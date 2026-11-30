@@ -11,18 +11,23 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import hashlib
 import html
+import io
 import json
+import math
 import mimetypes
 import os
 import re
 import sys
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+import zipfile
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
+from xml.sax.saxutils import escape as xml_escape
 
 
 # The export implementation already owns the isolated DingTalk browser profile
@@ -37,10 +42,15 @@ from export_dingtalk import (  # noqa: E402
     DEFAULT_PORT,
     ENTRY_URL,
     SUPPORTED_HOSTS,
+    alternate_dingtalk_url,
     auth_path_from_args,
     connect_dingtalk_browser,
     default_auth_path,
     default_profile_path,
+    ensure_dingtalk_login_page,
+    format_cdp_error,
+    is_dingtalk_auth_error,
+    open_dingtalk_target,
     parse_dingtalk_url,
     safe_path_segment,
     save_auth_summary,
@@ -59,16 +69,21 @@ from wandao_core.report import finalize_report  # noqa: E402
 
 
 PLUGIN_ID = "dingtalk-import"
-IMPORT_HELPER_VERSION = 1
+IMPORT_HELPER_VERSION = 3
 MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 CDP_CHUNK_BYTES = 384 * 1024
 DEFAULT_REQUEST_DELAY = 0.3
 DEFAULT_REQUEST_JITTER = 0.2
+EXCEL_MAX_ROWS = 1_048_576
+EXCEL_MAX_COLS = 16_384
+MAX_DELIMITED_CELLS = 250_000
 
 # Values are DingTalk's documentType enum observed in the web importer.  Do
 # not guess unsupported types: for example, PDF is a cloud-file capability and
-# not an online-document import capability.
+# not an online-document import capability.  DingTalk natively converts xls and
+# xlsx to online spreadsheets (documentType=1); csv/tsv are converted locally
+# into standard OOXML .xlsx before upload so they use the same verified path.
 ONLINE_DOCUMENT_TYPES: dict[str, int] = {
     "doc": 0,
     "docx": 0,
@@ -78,14 +93,43 @@ ONLINE_DOCUMENT_TYPES: dict[str, int] = {
     "markdown": 0,
     "xls": 1,
     "xlsx": 1,
+    "csv": 1,
+    "tsv": 1,
     "xmind": 6,
 }
 
+DOCUMENT_TYPE_NAMES: dict[int, str] = {
+    0: "文档",
+    1: "表格",
+    6: "思维导图",
+}
+
+KNOWN_CONTENT_TYPES: dict[str, str] = {
+    "md": "text/markdown",
+    "mark": "text/markdown",
+    "markdown": "text/markdown",
+    "txt": "text/plain",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "csv": "text/csv",
+    "tsv": "text/tab-separated-values",
+}
+
 MARKDOWN_SUFFIXES = {"md", "mark", "markdown"}
+SPREADSHEET_SUFFIXES = {"xls", "xlsx", "csv", "tsv"}
+DELIMITED_TABLE_DELIMITERS: dict[str, str] = {
+    "csv": ",",
+    "tsv": "\t",
+}
 IMAGE_SUFFIXES = {
     ".apng", ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tif", ".tiff", ".webp",
 }
 IGNORED_DIRECTORY_NAMES = {".git", ".wandao", "__pycache__", ".ds_store"}
+_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_INVALID_SHEET_NAME_RE = re.compile(r"[\[\]:*?/\\]")
+_SAFE_EXCEL_NUMBER_RE = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
 
 
 @dataclass(frozen=True)
@@ -111,9 +155,21 @@ class LocalResource:
 class PreparedDocument:
     document: LocalDocument
     data: bytes
+    upload_name: str = ""
+    upload_suffix: str = ""
+    upload_content_type: str = ""
+    converted_from: str = ""
     resources: list[LocalResource] = field(default_factory=list)
     image_reference_count: int = 0
     image_warnings: list[dict[str, str]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.upload_suffix:
+            self.upload_suffix = self.document.suffix
+        if not self.upload_name:
+            self.upload_name = self.document.path.name
+        if not self.upload_content_type:
+            self.upload_content_type = _file_content_type(self.document.path, self.upload_suffix)
 
 
 @dataclass
@@ -125,6 +181,7 @@ class ImportPlan:
     folders: list[tuple[str, ...]]
     referenced_resources: dict[str, LocalResource]
     skipped_files: list[dict[str, str]]
+    folder_conflicts: list[dict[str, str]] = field(default_factory=list)
 
 
 def _json(value: Any) -> str:
@@ -189,11 +246,14 @@ def _document_type_for(path: Path) -> int | None:
     return ONLINE_DOCUMENT_TYPES.get(path.suffix.lower().lstrip("."))
 
 
+def _document_type_name(document_type: int) -> str:
+    return DOCUMENT_TYPE_NAMES.get(document_type, "文档")
+
+
 def _file_content_type(path: Path, suffix: str) -> str:
-    if suffix in MARKDOWN_SUFFIXES:
-        return "text/markdown"
-    if suffix == "txt":
-        return "text/plain"
+    normalized = str(suffix or "").lower().lstrip(".")
+    if normalized in KNOWN_CONTENT_TYPES:
+        return KNOWN_CONTENT_TYPES[normalized]
     guessed, _encoding = mimetypes.guess_type(str(path))
     return guessed or "application/octet-stream"
 
@@ -211,31 +271,390 @@ def _walk_files(source: Path, is_directory: bool) -> Iterable[Path]:
         yield candidate
 
 
-def _make_document(path: Path, source_root: Path) -> LocalDocument | None:
+_EXPORT_NUMBER_PREFIX_RE = re.compile(r"^(?!(?:19|20)\d{2}-)\d{2,3}-\s*")
+_MARKDOWN_H1_RE = re.compile(r"^\s*#\s+(.+?)\s*#*\s*$")
+
+
+def strip_export_number_prefix(value: str) -> str:
+    text = str(value or "").strip()
+    stripped = _EXPORT_NUMBER_PREFIX_RE.sub("", text).strip()
+    return stripped or text
+
+
+def _title_from_markdown(path: Path) -> str:
+    try:
+        markdown = _read_markdown(path)
+    except Exception:  # noqa: BLE001 - fallback to filename when unreadable.
+        return ""
+    lines = markdown.splitlines()
+    index = 0
+    if lines and lines[0].strip() == "---":
+        index = 1
+        while index < len(lines) and lines[index].strip() != "---":
+            index += 1
+        index = index + 1 if index < len(lines) else 0
+    in_fence = False
+    for line in lines[index:]:
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = _MARKDOWN_H1_RE.match(line)
+        if match:
+            candidate = safe_path_segment(match.group(1), "")
+            if candidate:
+                return candidate
+    return ""
+
+
+def _make_document(path: Path, source_root: Path, *, keep_number_prefix: bool = False) -> LocalDocument | None:
     document_type = _document_type_for(path)
     if document_type is None:
         return None
     relative_path = path.relative_to(source_root)
     suffix = path.suffix.lower().lstrip(".")
-    title = safe_path_segment(path.stem, "未命名文档")
+    if keep_number_prefix:
+        title = safe_path_segment(path.stem, "未命名文档")
+        folders = tuple(safe_path_segment(part, "未命名目录") for part in relative_path.parts[:-1])
+    else:
+        markdown_title = _title_from_markdown(path) if suffix in MARKDOWN_SUFFIXES else ""
+        title = markdown_title or safe_path_segment(strip_export_number_prefix(path.stem), "未命名文档")
+        folders = tuple(
+            safe_path_segment(strip_export_number_prefix(part), "未命名目录")
+            for part in relative_path.parts[:-1]
+        )
     return LocalDocument(
         path=path,
         relative_path=relative_path,
         title=title,
         suffix=suffix,
         document_type=document_type,
-        folders=tuple(safe_path_segment(part, "未命名目录") for part in relative_path.parts[:-1]),
+        folders=folders,
     )
 
 
-def _read_markdown(path: Path) -> str:
+def _resolve_folder_paths(
+    documents: Iterable[LocalDocument],
+    *,
+    keep_number_prefix: bool,
+) -> tuple[dict[tuple[str, ...], tuple[str, ...]], list[dict[str, str]]]:
+    """Map every source folder tuple to a unique target folder tuple without silent merges."""
+    children_by_parent: dict[tuple[str, ...], set[str]] = {}
+    for document in documents:
+        source_parts = document.relative_path.parts[:-1]
+        for depth in range(len(source_parts)):
+            parent = source_parts[:depth]
+            children_by_parent.setdefault(parent, set()).add(source_parts[depth])
+
+    source_to_target: dict[tuple[str, ...], tuple[str, ...]] = {(): ()}
+    conflicts: list[dict[str, str]] = []
+
+    for parent in sorted(children_by_parent, key=lambda item: (len(item), tuple(part.casefold() for part in item))):
+        raw_children = sorted(children_by_parent[parent], key=lambda item: (item.casefold(), item))
+        preserved_names = {raw: safe_path_segment(raw, "未命名目录") for raw in raw_children}
+        stripped_names = {
+            raw: (preserved_names[raw] if keep_number_prefix else safe_path_segment(strip_export_number_prefix(raw), "未命名目录"))
+            for raw in raw_children
+        }
+        keep_original: set[str] = set(raw_children) if keep_number_prefix else set()
+
+        while True:
+            buckets: dict[str, list[str]] = {}
+            for raw in raw_children:
+                candidate = preserved_names[raw] if raw in keep_original else stripped_names[raw]
+                buckets.setdefault(candidate.casefold(), []).append(raw)
+            changed = False
+            for group in buckets.values():
+                if len(group) > 1:
+                    for raw in group:
+                        if raw not in keep_original:
+                            keep_original.add(raw)
+                            changed = True
+            if not changed:
+                break
+
+        parent_target = source_to_target[parent]
+        used_casefold: set[str] = set()
+        for raw in raw_children:
+            base_name = preserved_names[raw] if raw in keep_original else stripped_names[raw]
+            final_name = base_name
+            disambiguated = False
+            if final_name.casefold() in used_casefold:
+                disambiguated = True
+                suffix_index = 2
+                while True:
+                    tag = f" ({suffix_index})"
+                    candidate = f"{base_name[: max(1, 90 - len(tag))]}{tag}"
+                    if candidate.casefold() not in used_casefold:
+                        final_name = candidate
+                        break
+                    suffix_index += 1
+            used_casefold.add(final_name.casefold())
+            source_path = (*parent, raw)
+            target_path = (*parent_target, final_name)
+            source_to_target[source_path] = target_path
+            if disambiguated or (not keep_number_prefix and raw in keep_original and final_name != stripped_names[raw]):
+                conflicts.append({
+                    "sourcePath": "/".join(source_path),
+                    "targetPath": "/".join(target_path),
+                    "reason": "同级目录重名，已保留原目录名或自动消歧以避免合并",
+                })
+
+    return source_to_target, conflicts
+
+
+def _read_text_file(path: Path, label: str = "文本") -> str:
     raw = path.read_bytes()
     for encoding in ("utf-8-sig", "utf-8", "gb18030"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
             continue
-    raise ExportError(f"Markdown 不是 UTF-8 或 GB18030 文本：{path}")
+    raise ExportError(f"{label}不是 UTF-8 或 GB18030 文本：{path}")
+
+
+def _read_markdown(path: Path) -> str:
+    return _read_text_file(path, label="Markdown")
+
+
+def _sanitize_xml_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return _XML_INVALID_RE.sub("", str(value))
+
+
+def _xml_attr(value: Any) -> str:
+    return xml_escape(_sanitize_xml_text(value), {'"': "&quot;", "'": "&apos;"})
+
+
+def _sanitize_sheet_name(name: str, fallback: str = "Sheet1") -> str:
+    cleaned = _INVALID_SHEET_NAME_RE.sub("_", _sanitize_xml_text(name)).strip().strip("'")
+    cleaned = cleaned[:31].strip().strip("'")
+    return cleaned or fallback
+
+
+def _col_index_to_letter(col_index: int) -> str:
+    n = col_index + 1
+    if n <= 0:
+        return "A"
+    letters: list[str] = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters.append(chr(ord("A") + rem))
+    return "".join(reversed(letters))
+
+
+def _is_safe_excel_number(text: str) -> bool:
+    stripped = text.strip()
+    if stripped != text or not _SAFE_EXCEL_NUMBER_RE.match(stripped):
+        return False
+    digits = stripped.lstrip("-").replace(".", "")
+    if len(digits) > 15:
+        return False
+    try:
+        return math.isfinite(float(stripped))
+    except ValueError:
+        return False
+
+
+def _display_width(text: str) -> int:
+    width = 0
+    for line in text.splitlines() or [""]:
+        line_width = sum(2 if ord(ch) > 127 else 1 for ch in line)
+        if line_width > width:
+            width = line_width
+    return width
+
+
+def delimited_table_to_xlsx_bytes(
+    text: str,
+    *,
+    delimiter: str = ",",
+    sheet_name: str = "Sheet1",
+    max_cells: int = MAX_DELIMITED_CELLS,
+) -> bytes:
+    """Convert CSV/TSV text into a standard OOXML .xlsx workbook using stdlib only."""
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    rows: list[list[str]] = []
+    max_cols = 0
+    total_cells = 0
+    for row in reader:
+        if len(rows) >= EXCEL_MAX_ROWS:
+            raise ExportError(f"表格行数超过 Excel 上限（{EXCEL_MAX_ROWS} 行）")
+        if len(row) > EXCEL_MAX_COLS:
+            raise ExportError(f"表格列数超过 Excel 上限（{EXCEL_MAX_COLS} 列）")
+        cleaned_row = [_sanitize_xml_text(cell) for cell in row]
+        total_cells += len(cleaned_row)
+        if total_cells > max_cells:
+            raise ExportError(f"表格单元格数量超过单文件安全上限（{max_cells} 格）")
+        rows.append(cleaned_row)
+        if len(cleaned_row) > max_cols:
+            max_cols = len(cleaned_row)
+
+    shared_strings: list[str] = []
+    shared_index: dict[str, int] = {}
+
+    def intern_string(value: str) -> int:
+        existing = shared_index.get(value)
+        if existing is not None:
+            return existing
+        index = len(shared_strings)
+        shared_strings.append(value)
+        shared_index[value] = index
+        return index
+
+    col_widths: dict[int, float] = {}
+    row_xml_parts: list[str] = []
+    for row_idx, row in enumerate(rows):
+        excel_row = row_idx + 1
+        style_id = 1 if row_idx == 0 else 0
+        cell_parts: list[str] = []
+        for col_idx, raw_value in enumerate(row):
+            if raw_value == "":
+                continue
+            width = min(48.0, max(8.0, float(_display_width(raw_value)) + 2.5))
+            if width > col_widths.get(col_idx, 0.0):
+                col_widths[col_idx] = width
+            ref = f"{_col_index_to_letter(col_idx)}{excel_row}"
+            if row_idx > 0 and _is_safe_excel_number(raw_value):
+                cell_parts.append(f'<c r="{ref}" s="{style_id}"><v>{raw_value}</v></c>')
+            else:
+                sst_idx = intern_string(raw_value)
+                cell_parts.append(f'<c r="{ref}" t="s" s="{style_id}"><v>{sst_idx}</v></c>')
+        if cell_parts:
+            row_xml_parts.append(f'<row r="{excel_row}">{"".join(cell_parts)}</row>')
+
+    cols_xml = ""
+    if col_widths:
+        col_defs = [
+            f'<col min="{idx + 1}" max="{idx + 1}" width="{width:.2f}" customWidth="1"/>'
+            for idx, width in sorted(col_widths.items())
+        ]
+        cols_xml = f"<cols>{''.join(col_defs)}</cols>"
+
+    dimension = (
+        f"A1:{_col_index_to_letter(max(0, max_cols - 1))}{max(1, len(rows))}"
+        if rows and max_cols > 0
+        else "A1"
+    )
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<dimension ref="{dimension}"/>'
+        '<sheetViews><sheetView workbookViewId="0"/></sheetViews>'
+        '<sheetFormatPr defaultRowHeight="20"/>'
+        f"{cols_xml}"
+        f'<sheetData>{"".join(row_xml_parts)}</sheetData>'
+        "</worksheet>"
+    )
+
+    sst_items: list[str] = []
+    for item in shared_strings:
+        preserve = ' xml:space="preserve"' if (item.startswith(" ") or item.endswith(" ") or "\n" in item or "\t" in item) else ""
+        sst_items.append(f"<si><t{preserve}>{xml_escape(item)}</t></si>")
+    shared_strings_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        f'count="{len(shared_strings)}" uniqueCount="{len(shared_strings)}">'
+        f'{"".join(sst_items)}'
+        "</sst>"
+    )
+
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2">'
+        '<font><sz val="11"/><name val="Microsoft YaHei"/></font>'
+        '<font><b/><sz val="11"/><name val="Microsoft YaHei"/></font>'
+        "</fonts>"
+        '<fills count="3">'
+        '<fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFF2F4F7"/><bgColor indexed="64"/></patternFill></fill>'
+        "</fills>"
+        '<borders count="2">'
+        "<border><left/><right/><top/><bottom/><diagonal/></border>"
+        '<border>'
+        '<left style="thin"><color rgb="FFD9D9D9"/></left>'
+        '<right style="thin"><color rgb="FFD9D9D9"/></right>'
+        '<top style="thin"><color rgb="FFD9D9D9"/></top>'
+        '<bottom style="thin"><color rgb="FFD9D9D9"/></bottom>'
+        "<diagonal/>"
+        "</border>"
+        "</borders>"
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1">'
+        '<alignment vertical="center" wrapText="1"/>'
+        "</xf>"
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">'
+        '<alignment vertical="center" wrapText="1"/>'
+        "</xf>"
+        "</cellXfs>"
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        "</styleSheet>"
+    )
+
+    safe_sheet = _xml_attr(_sanitize_sheet_name(sheet_name))
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets><sheet name="{safe_sheet}" sheetId="1" r:id="rId1"/></sheets>'
+        "</workbook>"
+    )
+    workbook_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+        "</Relationships>"
+    )
+    root_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    content_types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+        "</Types>"
+    )
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types_xml.encode("utf-8"))
+        archive.writestr("_rels/.rels", root_rels_xml.encode("utf-8"))
+        archive.writestr("xl/workbook.xml", workbook_xml.encode("utf-8"))
+        archive.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml.encode("utf-8"))
+        archive.writestr("xl/styles.xml", styles_xml.encode("utf-8"))
+        archive.writestr("xl/sharedStrings.xml", shared_strings_xml.encode("utf-8"))
+        archive.writestr("xl/worksheets/sheet1.xml", sheet_xml.encode("utf-8"))
+    return buffer.getvalue()
+
+
+def _validate_spreadsheet_bytes(data: bytes, suffix: str, relative_path: Path) -> None:
+    if not data:
+        raise ExportError(f"表格文件为空，无法导入：{relative_path}")
+    if suffix != "xlsx":
+        return
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), mode="r") as archive:
+            names = {name.lower() for name in archive.namelist()}
+    except zipfile.BadZipFile as exc:
+        raise ExportError(f"无效的 Excel (.xlsx) 文件，无法作为钉钉表格导入：{relative_path}") from exc
+    if "[content_types].xml" not in names or "xl/workbook.xml" not in names:
+        raise ExportError(f"Excel (.xlsx) 文件缺少工作簿结构，无法作为钉钉表格导入：{relative_path}")
 
 
 def _normalize_reference_id(value: str) -> str:
@@ -361,8 +780,35 @@ def prepare_document(
 ) -> PreparedDocument:
     if document.path.stat().st_size > MAX_DOCUMENT_BYTES:
         raise ExportError(f"文件超过 {MAX_DOCUMENT_BYTES // 1024 // 1024} MB 限制：{document.relative_path}")
+    if document.suffix in DELIMITED_TABLE_DELIMITERS:
+        delimiter = DELIMITED_TABLE_DELIMITERS[document.suffix]
+        raw_text = _read_text_file(document.path, label=document.suffix.upper() + " 表格")
+        xlsx_bytes = delimited_table_to_xlsx_bytes(
+            raw_text,
+            delimiter=delimiter,
+            sheet_name=document.title,
+        )
+        if len(xlsx_bytes) > MAX_DOCUMENT_BYTES:
+            raise ExportError(f"表格转换后超过 {MAX_DOCUMENT_BYTES // 1024 // 1024} MB 限制：{document.relative_path}")
+        return PreparedDocument(
+            document=document,
+            data=xlsx_bytes,
+            upload_name=f"{document.path.stem}.xlsx",
+            upload_suffix="xlsx",
+            upload_content_type=KNOWN_CONTENT_TYPES["xlsx"],
+            converted_from=document.suffix,
+        )
     if document.suffix not in MARKDOWN_SUFFIXES:
-        return PreparedDocument(document=document, data=document.path.read_bytes())
+        data = document.path.read_bytes()
+        if document.suffix in SPREADSHEET_SUFFIXES:
+            _validate_spreadsheet_bytes(data, document.suffix, document.relative_path)
+        return PreparedDocument(
+            document=document,
+            data=data,
+            upload_name=document.path.name,
+            upload_suffix=document.suffix,
+            upload_content_type=_file_content_type(document.path, document.suffix),
+        )
     markdown = _read_markdown(document.path)
     rewritten, resources, reference_count, warnings = rewrite_markdown_images(
         markdown,
@@ -373,6 +819,9 @@ def prepare_document(
     return PreparedDocument(
         document=document,
         data=rewritten.encode("utf-8"),
+        upload_name=document.path.name,
+        upload_suffix=document.suffix,
+        upload_content_type=_file_content_type(document.path, document.suffix),
         resources=resources,
         image_reference_count=reference_count,
         image_warnings=warnings,
@@ -382,26 +831,52 @@ def prepare_document(
 def build_import_plan(args: argparse.Namespace) -> ImportPlan:
     source, is_directory = _source_path(args)
     source_root = _source_root(args, source, is_directory)
+    keep_number_prefix = bool(getattr(args, "keep_number_prefix", False))
     resource_cache: dict[str, LocalResource] = {}
     documents: list[LocalDocument] = []
     skipped: list[dict[str, str]] = []
     all_files: list[Path] = []
     for path in _walk_files(source, is_directory):
         all_files.append(path)
-        document = _make_document(path, source_root)
+        document = _make_document(path, source_root, keep_number_prefix=keep_number_prefix)
         if document:
             documents.append(document)
         elif path.suffix.lower() not in IMAGE_SUFFIXES:
             skipped.append({"path": _relative_key(path.relative_to(source_root)), "reason": "钉钉在线文档导入暂不支持该文件类型"})
 
     documents.sort(key=lambda item: item.relative_path.as_posix().casefold())
+    if not documents:
+        raise ExportError("没有找到可导入的文档。支持 Markdown、TXT、Word、Excel（.xls/.xlsx）、CSV/TSV 表格和 XMind。")
+
+    folder_scope_docs: list[LocalDocument] = list(documents)
+    if not is_directory and str(getattr(args, "source_dir", "") or "").strip() and source_root.is_dir():
+        folder_scope_docs = [
+            doc
+            for candidate in _walk_files(source_root, True)
+            if (doc := _make_document(candidate, source_root, keep_number_prefix=keep_number_prefix)) is not None
+        ]
+    folder_map_by_source, all_folder_conflicts = _resolve_folder_paths(
+        folder_scope_docs,
+        keep_number_prefix=keep_number_prefix,
+    )
+    documents = [
+        replace(doc, folders=folder_map_by_source.get(doc.relative_path.parts[:-1], doc.folders))
+        for doc in documents
+    ]
+
     if getattr(args, "import_one", False) and not getattr(args, "source_file", ""):
         documents = documents[:1]
     max_import = max(0, int(getattr(args, "max_import", 0) or 0))
     if max_import:
         documents = documents[:max_import]
-    if not documents:
-        raise ExportError("没有找到可导入的文档。支持 Markdown、TXT、Word、Excel 和 XMind。")
+
+    used_source_folders: set[tuple[str, ...]] = set()
+    for doc in documents:
+        source_parts = doc.relative_path.parts[:-1]
+        for depth in range(1, len(source_parts) + 1):
+            used_source_folders.add(source_parts[:depth])
+    used_source_keys = {"/".join(parts) for parts in used_source_folders}
+    folder_conflicts = [item for item in all_folder_conflicts if item["sourcePath"] in used_source_keys]
 
     prepared: dict[str, PreparedDocument] = {}
     referenced_resource_paths: set[Path] = set()
@@ -419,7 +894,8 @@ def build_import_plan(args: argparse.Namespace) -> ImportPlan:
         for document in documents:
             for length in range(1, len(document.folders) + 1):
                 folders.add(document.folders[:length])
-    root_folder_name = safe_path_segment(source_root.name, "导入内容") if is_directory and not getattr(args, "no_create_root_folder", False) else ""
+    raw_root_name = source_root.name if keep_number_prefix else strip_export_number_prefix(source_root.name)
+    root_folder_name = safe_path_segment(raw_root_name, "导入内容") if is_directory and not getattr(args, "no_create_root_folder", False) else ""
     return ImportPlan(
         source_root=source_root,
         root_folder_name=root_folder_name,
@@ -428,6 +904,7 @@ def build_import_plan(args: argparse.Namespace) -> ImportPlan:
         folders=sorted(folders, key=lambda item: (len(item), tuple(part.casefold() for part in item))),
         referenced_resources=resource_cache,
         skipped_files=sorted(skipped, key=lambda item: item["path"].casefold()),
+        folder_conflicts=folder_conflicts,
     )
 
 
@@ -453,6 +930,11 @@ DINGTALK_IMPORT_HELPER_JS = rf"""
 (() => {{
   if (window.__wandaoDingTalkImport && window.__wandaoDingTalkImport.version === {IMPORT_HELPER_VERSION}) return true;
   const base = location.origin;
+  const SUPPORTED_HOSTS = new Set(['docs.dingtalk.com', 'alidocs.dingtalk.com']);
+  const TOKEN_CACHE_TTL_MS = 120000;
+  let cachedToken = '';
+  let tokenExpiresAt = 0;
+  let cachedCorpId = '';
   const pending = new Map();
   const resources = new Map();
   const withTimeout = async (promise, timeoutMs, label) => {{
@@ -482,27 +964,76 @@ DINGTALK_IMPORT_HELPER_JS = rf"""
       throw error;
     }} finally {{ clearTimeout(timer); }}
   }};
-  const authHeaders = async () => {{
-    const {{payload}} = await fetchJson('/portal/api/v1/token/getAccessToken', {{method:'POST', credentials:'include'}}, 30000);
-    const token = payload && payload.data && payload.data.accessToken;
-    if (!token) throw new Error('钉钉登录已失效，请重新登录并保存会话。');
+  const isAuthFailure = (status, payload) => {{
+    if (status === 401) return true;
+    const raw = apiError(payload && (payload.errorCode || payload.code || payload.errorMessage || payload.message), '');
+    return /unauth|not.?login|invalid.?token|token.?expired|access.?token|未登录|失效|过期/i.test(raw);
+  }};
+  const fetchAccessToken = async (forceRefresh = false) => {{
+    const host = text(location.hostname).toLowerCase();
+    if (!SUPPORTED_HOSTS.has(host)) {{
+      throw new Error('当前页面位于 ' + location.origin + '（非钉钉文档域），请切换到已登录的钉钉文档页面后重试。');
+    }}
+    if (!forceRefresh && cachedToken && Date.now() < tokenExpiresAt) {{
+      return {{token: cachedToken, fromCache: true}};
+    }}
+    const {{response, payload}} = await fetchJson('/portal/api/v1/token/getAccessToken', {{method:'POST', credentials:'include'}}, 30000);
+    const data = payload && payload.data || {{}};
+    const token = data.accessToken;
+    if (!token) {{
+      cachedToken = '';
+      tokenExpiresAt = 0;
+      const code = apiError(payload && (payload.errorCode || payload.code), '').slice(0, 100);
+      const msg = apiError(payload && (payload.errorMessage || payload.message), '').slice(0, 160);
+      const detail = [code, msg].filter(Boolean).join(': ');
+      const suffix = detail ? ', ' + detail : '';
+      if (response.status === 429 || /rate.?limit|too.?many|frequen|限流|频繁/i.test(detail)) {{
+        throw new Error('钉钉请求频率过高（HTTP ' + response.status + suffix + '），触发临时限流，请稍后重试。');
+      }}
+      if (response.status >= 500) {{
+        throw new Error('钉钉服务暂时不可用（HTTP ' + response.status + suffix + '），请稍后重试。');
+      }}
+      throw new Error('钉钉登录已失效，请重新登录并保存会话。（域名=' + host + ', HTTP ' + response.status + suffix + '）');
+    }}
+    const rawExpiresIn = Number(data.expiresIn || data.expireIn || 0);
+    const ttlMs = Number.isFinite(rawExpiresIn) && rawExpiresIn >= 30
+      ? Math.min(TOKEN_CACHE_TTL_MS, Math.max(30000, Math.floor(rawExpiresIn * 500)))
+      : TOKEN_CACHE_TTL_MS;
+    cachedToken = text(token);
+    tokenExpiresAt = Date.now() + ttlMs;
+    return {{token: cachedToken, fromCache: false}};
+  }};
+  const authHeaders = async (forceRefresh = false) => {{
+    const {{token, fromCache}} = await fetchAccessToken(forceRefresh);
     const headers = {{'A-Token': token}};
     const match = document.cookie.match(/(?:^|;\s*)portal_corp_id=([^;]+)/);
     if (match && match[1]) {{
-      headers['corp-id'] = decodeURIComponent(match[1]);
+      cachedCorpId = decodeURIComponent(match[1]);
+      headers['corp-id'] = cachedCorpId;
+    }} else if (cachedCorpId) {{
+      headers['corp-id'] = cachedCorpId;
     }} else {{
       const {{payload:userPayload}} = await fetchJson('/api/users/getUserInfo', {{method:'POST', credentials:'include', headers}}, 30000);
       const orgs = userPayload && userPayload.data && (userPayload.data.orgs || userPayload.data.orgDTOList) || [];
       const main = Array.isArray(orgs) && (orgs.find((item) => item && item.isMainOrg) || orgs[0]) || {{}};
       const corpId = main.corpId || main.id || '';
-      if (corpId) headers['corp-id'] = text(corpId);
+      if (corpId) {{
+        cachedCorpId = text(corpId);
+        headers['corp-id'] = cachedCorpId;
+      }}
     }}
-    return headers;
+    return {{headers, fromCache}};
   }};
-  const requestJson = async (path, options = {{}}, timeoutMs = 45000) => {{
-    const headers = Object.assign({{}}, await authHeaders(), options.headers || {{}});
+  const requestJson = async (path, options = {{}}, timeoutMs = 45000, allowRetry = true) => {{
+    const {{headers: auth, fromCache}} = await authHeaders(!allowRetry);
+    const headers = Object.assign({{}}, auth, options.headers || {{}});
     const {{response, payload}} = await fetchJson(base + path, Object.assign({{credentials:'include'}}, options, {{headers}}), timeoutMs);
     if (!response.ok || !payload || !payload.isSuccess) {{
+      if (allowRetry && fromCache && isAuthFailure(response.status, payload)) {{
+        cachedToken = '';
+        tokenExpiresAt = 0;
+        return requestJson(path, options, timeoutMs, false);
+      }}
       throw new Error(apiError(payload && (payload.message || payload.errorMessage || payload.errorCode), 'HTTP ' + response.status));
     }}
     return payload.data || {{}};
@@ -578,7 +1109,7 @@ DINGTALK_IMPORT_HELPER_JS = rf"""
     if (!resKey || !uploadUrl) throw new Error('钉钉没有返回临时上传地址');
     const response = await withTimeout(fetch(uploadUrl, {{
       method:'PUT', headers:{{'Content-Type':item.contentType}}, body:bytes
-    }}), 60000, '文件上传');
+    }}), 120000, '文件上传');
     if (!response.ok) throw new Error('钉钉临时文件上传失败：HTTP ' + response.status);
     const accessInfo = await portal('/r/Adaptor/DingTalkDocPortalI/getTmpResAccessInfo', [resKey]);
     const accessUrl = text(accessInfo.url || accessInfo.downloadUrl || accessInfo.accessUrl);
@@ -638,10 +1169,13 @@ DINGTALK_IMPORT_HELPER_JS = rf"""
       }};
       const result = await requestJson('/box/api/v2/import/document', {{
         method:'POST', headers:{{'Content-Type':'application/json;charset=UTF-8'}}, body:JSON.stringify(body)
-      }}, 90000);
+      }}, 150000);
       const entry = safeDentry(result.dentry || result);
       const status = Number(result.status);
-      if (Number.isFinite(status) && status !== 0) throw new Error('钉钉文档导入返回失败状态：' + status);
+      if (Number.isFinite(status) && status !== 0) {{
+        const detail = apiError(result.errorMessage || result.message || result.failReason, '');
+        throw new Error('钉钉文档导入返回失败状态：' + status + (detail ? '（' + detail + '）' : ''));
+      }}
       if (!entry.dentryUuid) throw new Error('钉钉文档导入后未返回文档标识');
       return {{dentryUuid:entry.dentryUuid, name:entry.name, parentDentryUuid:entry.parentDentryUuid, status:0}};
     }},
@@ -658,9 +1192,15 @@ def install_import_helper(cdp: CDPClient) -> None:
 
 
 def call_import_helper(cdp: CDPClient, method: str, *args: Any, timeout: int = 90) -> dict[str, Any]:
-    install_import_helper(cdp)
-    expression = f"window.__wandaoDingTalkImport[{_json(method)}](...{_json(list(args))})"
-    result = cdp.evaluate(expression, timeout=timeout)
+    try:
+        install_import_helper(cdp)
+        expression = f"window.__wandaoDingTalkImport[{_json(method)}](...{_json(list(args))})"
+        result = cdp.evaluate(expression, timeout=timeout)
+    except ExportError as exc:
+        formatted = format_cdp_error(exc, method)
+        if formatted != str(exc):
+            raise ExportError(formatted) from exc
+        raise
     if not isinstance(result, dict):
         raise ExportError("钉钉页面没有返回有效数据，请重新登录后重试。")
     return result
@@ -671,7 +1211,7 @@ def save_import_auth_summary(args: argparse.Namespace, cdp: CDPClient) -> dict[s
     auth_file = auth_path_from_args(args)
     # Reuse export's private summary writer through save_auth_summary so the
     # two providers intentionally share one browser profile/session record.
-    summary = save_auth_summary(args, cdp)
+    summary = save_auth_summary(args, cdp, profile=profile)
     return {"authFile": str(auth_file), "displayName": str(profile.get("displayName") or summary.get("displayName") or "")}
 
 
@@ -686,6 +1226,7 @@ def run_login(args: argparse.Namespace) -> dict[str, Any]:
             last_error = ""
             while time.time() < deadline:
                 try:
+                    cdp = ensure_dingtalk_login_page(args, cdp)
                     return finalize_report(
                         {"platform": "dingtalk", "loggedIn": True, **save_import_auth_summary(args, cdp)},
                         provider=PLUGIN_ID,
@@ -697,6 +1238,7 @@ def run_login(args: argparse.Namespace) -> dict[str, Any]:
             raise ExportError(last_error or "未检测到钉钉登录状态。")
         input()
         check_stopped(args)
+        cdp = ensure_dingtalk_login_page(args, cdp)
         return finalize_report(
             {"platform": "dingtalk", "loggedIn": True, **save_import_auth_summary(args, cdp)},
             provider=PLUGIN_ID,
@@ -710,7 +1252,14 @@ def run_login(args: argparse.Namespace) -> dict[str, Any]:
 
 def resolve_target_folder(cdp: CDPClient, target_url: str) -> dict[str, str]:
     requested_uuid = parse_target_url(target_url)
-    target = call_import_helper(cdp, "targetInfo", requested_uuid, timeout=60)
+    try:
+        target = call_import_helper(cdp, "targetInfo", requested_uuid, timeout=60)
+    except ExportError as exc:
+        alt_url = alternate_dingtalk_url(target_url) if is_dingtalk_auth_error(exc) and hasattr(cdp, "navigate") else None
+        if not alt_url:
+            raise
+        open_dingtalk_target(cdp, alt_url)
+        target = call_import_helper(cdp, "targetInfo", requested_uuid, timeout=60)
     target_uuid = str(target.get("dentryUuid") or "")
     if not target_uuid:
         raise ExportError("钉钉目标目录没有返回有效标识。")
@@ -741,6 +1290,26 @@ def probe_target(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def plan_json(plan: ImportPlan, *, target: dict[str, str] | None = None) -> dict[str, Any]:
+    documents_payload: list[dict[str, Any]] = []
+    spreadsheet_count = 0
+    for document in plan.documents:
+        if document.document_type == 1:
+            spreadsheet_count += 1
+        prepared = plan.prepared_documents[_relative_key(document.relative_path)]
+        entry: dict[str, Any] = {
+            "path": _relative_key(document.relative_path),
+            "title": document.title,
+            "suffix": document.suffix,
+            "uploadSuffix": prepared.upload_suffix,
+            "documentType": document.document_type,
+            "documentTypeName": _document_type_name(document.document_type),
+            "folders": list(document.folders),
+            "localImageCount": len(prepared.resources),
+            "imageWarnings": prepared.image_warnings,
+        }
+        if prepared.converted_from:
+            entry["convertedFrom"] = prepared.converted_from
+        documents_payload.append(entry)
     return {
         "platform": "dingtalk",
         "readOnly": True,
@@ -748,21 +1317,12 @@ def plan_json(plan: ImportPlan, *, target: dict[str, str] | None = None) -> dict
         "rootFolderName": plan.root_folder_name,
         "target": target or {},
         "totalDocs": len(plan.documents),
+        "spreadsheetCount": spreadsheet_count,
         "folderCount": len(plan.folders) + (1 if plan.root_folder_name else 0),
         "imageReferenceCount": sum(item.image_reference_count for item in plan.prepared_documents.values()),
         "localImageCount": len(plan.referenced_resources),
-        "documents": [
-            {
-                "path": _relative_key(document.relative_path),
-                "title": document.title,
-                "suffix": document.suffix,
-                "documentType": document.document_type,
-                "folders": list(document.folders),
-                "localImageCount": len(plan.prepared_documents[_relative_key(document.relative_path)].resources),
-                "imageWarnings": plan.prepared_documents[_relative_key(document.relative_path)].image_warnings,
-            }
-            for document in plan.documents
-        ],
+        "documents": documents_payload,
+        "folderConflicts": plan.folder_conflicts,
         "skippedFiles": plan.skipped_files,
     }
 
@@ -848,6 +1408,7 @@ def _ensure_folder(
     checkpoint: Any,
     parts: tuple[str, ...],
     parent_uuid: str,
+    args: argparse.Namespace | None = None,
 ) -> str:
     key = _folder_key(parts)
     existing = folder_map.get(key)
@@ -857,6 +1418,7 @@ def _ensure_folder(
         return parent_uuid
     parent_key = _folder_key(parts[:-1])
     actual_parent = folder_map.get(parent_key, parent_uuid)
+    throttle_request(args)
     created = call_import_helper(cdp, "createFolder", actual_parent, parts[-1], timeout=90)
     folder_uuid = str(created.get("dentryUuid") or "")
     if not folder_uuid:
@@ -915,13 +1477,14 @@ def import_documents(args: argparse.Namespace) -> dict[str, Any]:
                 checkpoint=checkpoint,
                 parts=(plan.root_folder_name,),
                 parent_uuid=target_uuid,
+                args=args,
             )
             folders_created += int(len(folder_map) > before)
         if not args.flatten_folders:
             for folder in plan.folders:
                 parts = (plan.root_folder_name, *folder) if plan.root_folder_name else folder
                 before = len(folder_map)
-                _ensure_folder(cdp, folder_map=folder_map, checkpoint=checkpoint, parts=parts, parent_uuid=target_uuid)
+                _ensure_folder(cdp, folder_map=folder_map, checkpoint=checkpoint, parts=parts, parent_uuid=target_uuid, args=args)
                 folders_created += int(len(folder_map) > before)
 
         selected_documents = list(plan.documents)
@@ -949,7 +1512,7 @@ def import_documents(args: argparse.Namespace) -> dict[str, Any]:
                 target_parts = _required_folder_parts(plan, document)
                 parent_uuid = folder_map.get(_folder_key(target_parts), target_uuid)
                 if target_parts and not parent_uuid:
-                    parent_uuid = _ensure_folder(cdp, folder_map=folder_map, checkpoint=checkpoint, parts=target_parts, parent_uuid=target_uuid)
+                    parent_uuid = _ensure_folder(cdp, folder_map=folder_map, checkpoint=checkpoint, parts=target_parts, parent_uuid=target_uuid, args=args)
                 emit(args, f"开始导入钉钉文档：{document.title}", event="document.import.started", doc={"title": document.title, "index": index, "path": _relative_key(document.relative_path)})
                 for resource in prepared.resources:
                     check_stopped(args)
@@ -972,9 +1535,9 @@ def import_documents(args: argparse.Namespace) -> dict[str, Any]:
                     cdp,
                     resource_id=document_resource_id,
                     data=prepared.data,
-                    name=document.path.name,
-                    suffix=document.suffix,
-                    content_type=_file_content_type(document.path, document.suffix),
+                    name=prepared.upload_name,
+                    suffix=prepared.upload_suffix,
+                    content_type=prepared.upload_content_type,
                     replace_resources=document.suffix in MARKDOWN_SUFFIXES,
                 )
                 throttle_request(args)
@@ -987,7 +1550,7 @@ def import_documents(args: argparse.Namespace) -> dict[str, Any]:
                         "fileSize": int(uploaded_document.get("size") or len(prepared.data)),
                         "batchId": f"wandao-{int(time.time() * 1000)}-{index}",
                         "parentDentryUuid": parent_uuid,
-                        "suffix": document.suffix,
+                        "suffix": prepared.upload_suffix,
                         "documentType": document.document_type,
                     },
                     timeout=180,
@@ -1000,6 +1563,8 @@ def import_documents(args: argparse.Namespace) -> dict[str, Any]:
                         metadata={
                             "relativePath": _relative_key(document.relative_path),
                             "dentryUuid": target_id,
+                            "documentType": document.document_type,
+                            "uploadSuffix": prepared.upload_suffix,
                             "localImageCount": len(prepared.resources),
                             "imageWarnings": prepared.image_warnings,
                         },
@@ -1030,12 +1595,14 @@ def import_documents(args: argparse.Namespace) -> dict[str, Any]:
                 "sourceRoot": str(plan.source_root),
                 "rootFolderName": plan.root_folder_name,
                 "totalDocs": total,
+                "spreadsheetCount": sum(1 for doc in selected_documents if doc.document_type == 1),
                 "importedDocs": imported,
                 "skippedDocs": skipped,
                 "folderCount": len(folder_map),
                 "foldersCreated": folders_created,
                 "imageUploads": image_uploads,
                 "imageWarnings": image_warnings,
+                "folderConflicts": plan.folder_conflicts,
                 "skippedFiles": plan.skipped_files,
                 "failures": failures,
                 "elapsedSeconds": round(time.time() - started, 2),
@@ -1081,6 +1648,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--max-import", type=int, default=0, help="最多导入篇数，0 表示全部")
     parser.add_argument("--flatten-folders", action="store_true", help="平铺导入，不保留本地子目录")
     parser.add_argument("--no-create-root-folder", action="store_true", help="不在目标目录下新建同名根目录")
+    parser.add_argument("--keep-number-prefix", action="store_true", help="保留本地文件名和目录名中的序号前缀（如 01-、56-），不从 Markdown 一级标题提取文档名")
     parser.add_argument("--require-images", action="store_true", help="本地图片处理失败时令对应 Markdown 导入失败")
     parser.add_argument("--yes", action="store_true", help="确认创建钉钉目录和文档")
     add_checkpoint_args(parser)

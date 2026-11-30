@@ -561,8 +561,10 @@ class DingTalkExportTests(unittest.TestCase):
             dingtalk.read_limited_response(FakeResponse(), max_bytes=5)
 
     def test_document_requests_have_a_bounded_browser_timeout(self) -> None:
-        self.assertIn("version === 5", dingtalk.DINGTALK_HELPER_JS)
-        self.assertIn("version: 5", dingtalk.DINGTALK_HELPER_JS)
+        self.assertIn("version === 6", dingtalk.DINGTALK_HELPER_JS)
+        self.assertIn("version: 6", dingtalk.DINGTALK_HELPER_JS)
+        self.assertIn("fetchAccessToken", dingtalk.DINGTALK_HELPER_JS)
+        self.assertIn("TOKEN_CACHE_TTL_MS", dingtalk.DINGTALK_HELPER_JS)
         self.assertIn("fetchWithTimeout", dingtalk.DINGTALK_HELPER_JS)
         self.assertIn("fetchJsonWithTimeout", dingtalk.DINGTALK_HELPER_JS)
         self.assertIn("readArrayBufferWithTimeout", dingtalk.DINGTALK_HELPER_JS)
@@ -648,6 +650,159 @@ class DingTalkExportTests(unittest.TestCase):
         payload = json.loads(stdout[stdout.index("{") :])
         self.assertEqual(payload["kind"], "wandao.result")
         self.assertTrue(payload["loggedIn"])
+
+    def test_page_for_dingtalk_ignores_login_redirect_urls_and_prefers_workspace(self) -> None:
+        pages = [
+            {"type": "page", "url": "https://login.dingtalk.com/oauth2/challenge.htm?redirect_uri=https://docs.dingtalk.com/i/", "webSocketDebuggerUrl": "ws://login"},
+            {"type": "page", "url": "https://docs.dingtalk.com/", "webSocketDebuggerUrl": "ws://landing"},
+            {"type": "page", "url": "https://alidocs.dingtalk.com/i/nodes/abc", "webSocketDebuggerUrl": "ws://workspace"},
+        ]
+        with patch.object(dingtalk, "http_json", return_value=pages):
+            selected = dingtalk.page_for_dingtalk(9245, "https://docs.dingtalk.com/")
+            exact = dingtalk.page_for_dingtalk(9245, "https://alidocs.dingtalk.com/i/nodes/abc")
+        self.assertEqual(selected["webSocketDebuggerUrl"], "ws://workspace")
+        self.assertEqual(exact["webSocketDebuggerUrl"], "ws://workspace")
+
+    def test_open_dingtalk_target_skips_reload_when_already_on_target_path(self) -> None:
+        class FakeCdp:
+            def __init__(self) -> None:
+                self.navigated_to = ""
+
+            def navigate(self, url):
+                self.navigated_to = url
+
+            @staticmethod
+            def evaluate(_expression, timeout=0):
+                return {
+                    "host": "alidocs.dingtalk.com",
+                    "pathname": "/i/nodes/target-node",
+                    "readyState": "complete",
+                    "navToken": "",
+                }
+
+        cdp = FakeCdp()
+        dingtalk.open_dingtalk_target(cdp, "https://alidocs.dingtalk.com/i/nodes/target-node?rnd=1")
+        self.assertEqual(cdp.navigated_to, "")
+
+    def test_open_dingtalk_target_waits_until_previous_document_marker_clears(self) -> None:
+        class FakeCdp:
+            def __init__(self) -> None:
+                self.navigated_to = ""
+                self.marker = ""
+                self.polls = 0
+
+            def navigate(self, url):
+                self.navigated_to = url
+
+            def evaluate(self, expression, timeout=0):
+                if "window.__wandaoNavToken =" in expression:
+                    self.marker = expression.split('"', 2)[1]
+                    return True
+                if not self.navigated_to:
+                    return {
+                        "host": "alidocs.dingtalk.com",
+                        "pathname": "/i/nodes/old-node",
+                        "readyState": "complete",
+                        "navToken": "",
+                    }
+                self.polls += 1
+                return {
+                    "host": "alidocs.dingtalk.com",
+                    "pathname": "/i/nodes/new-node" if self.polls >= 2 else "/i/nodes/old-node",
+                    "readyState": "complete",
+                    "navToken": self.marker if self.polls == 1 else "",
+                }
+
+        cdp = FakeCdp()
+        with patch.object(dingtalk.time, "sleep"):
+            dingtalk.open_dingtalk_target(cdp, "https://alidocs.dingtalk.com/i/nodes/new-node")
+        self.assertEqual(cdp.navigated_to, "https://alidocs.dingtalk.com/i/nodes/new-node")
+        self.assertEqual(cdp.polls, 2)
+
+    def test_format_cdp_error_extracts_clean_js_error_message(self) -> None:
+        raw = (
+            "Page evaluation failed: {'exceptionId': 27, "
+            "'text': 'Uncaught (in promise) Error: 钉钉请求频率过高（HTTP 429），触发临时限流，请稍后重试。', "
+            "'exception': {'description': 'Error: 钉钉请求频率过高（HTTP 429），触发临时限流，请稍后重试。\\n at fetchAccessToken (<anonymous>:40:15)'}}"
+        )
+        formatted = dingtalk.format_cdp_error(dingtalk.ExportError(raw), "createFolder")
+        self.assertEqual(formatted, "钉钉请求频率过高（HTTP 429），触发临时限流，请稍后重试。（接口：createFolder）")
+
+    def test_ensure_dingtalk_login_page_switches_to_authenticated_docs_tab(self) -> None:
+        class FakeOldCdp:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def evaluate(self, _expression, timeout=0):
+                return {"host": "login.dingtalk.com", "pathname": "/oauth2/challenge.htm"}
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeNewCdp:
+            def __init__(self, ws_url: str) -> None:
+                self.ws_url = ws_url
+                self.connected = False
+                self.sent: list[str] = []
+
+            def connect(self) -> None:
+                self.connected = True
+
+            def send(self, method: str) -> None:
+                self.sent.append(method)
+
+        old_cdp = FakeOldCdp()
+        args = dingtalk.parse_args([])
+        with (
+            patch.object(dingtalk, "page_for_dingtalk", return_value={"webSocketDebuggerUrl": "ws://docs-tab"}),
+            patch.object(dingtalk, "CDPClient", FakeNewCdp),
+        ):
+            result = dingtalk.ensure_dingtalk_login_page(args, old_cdp)
+        self.assertIsInstance(result, FakeNewCdp)
+        self.assertEqual(result.ws_url, "ws://docs-tab")
+        self.assertTrue(result.connected)
+        self.assertEqual(result.sent, ["Runtime.enable", "Page.enable"])
+        self.assertTrue(old_cdp.closed)
+
+    def test_alternate_dingtalk_url_swaps_supported_hosts(self) -> None:
+        self.assertEqual(
+            dingtalk.alternate_dingtalk_url("https://alidocs.dingtalk.com/i/nodes/abc?x=1"),
+            "https://docs.dingtalk.com/i/nodes/abc?x=1",
+        )
+        self.assertEqual(
+            dingtalk.alternate_dingtalk_url("https://docs.dingtalk.com/i/nodes/abc"),
+            "https://alidocs.dingtalk.com/i/nodes/abc",
+        )
+
+    def test_root_entry_falls_back_to_alternate_host_on_auth_error(self) -> None:
+        class FakeCdp:
+            def __init__(self) -> None:
+                self.navigated: list[str] = []
+
+            def navigate(self, url: str) -> None:
+                self.navigated.append(url)
+
+            def evaluate(self, _expression: str, timeout: int = 0):
+                host = "docs.dingtalk.com" if self.navigated else "alidocs.dingtalk.com"
+                return {"host": host, "pathname": "/i/nodes/selected", "readyState": "complete", "navToken": ""}
+
+        cdp = FakeCdp()
+        calls = 0
+
+        def fake_call(_cdp, method, *call_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            self.assertEqual(method, "info")
+            if calls == 1:
+                raise dingtalk.ExportError("钉钉登录已失效，请重新登录并保存会话。（域名=alidocs.dingtalk.com, HTTP 401, 52600001）")
+            return {"dentryUuid": "selected", "name": "文档", "contentType": "alidoc", "dentryType": "file"}
+
+        args = dingtalk.parse_args(["--source-url", "https://alidocs.dingtalk.com/i/nodes/selected"])
+        with patch.object(dingtalk, "call_helper", side_effect=fake_call):
+            entry = dingtalk.root_entry(cdp, args.source_url, args)
+        self.assertEqual(calls, 2)
+        self.assertEqual(cdp.navigated, ["https://docs.dingtalk.com/i/nodes/selected"])
+        self.assertEqual(entry.uuid, "selected")
 
 
 if __name__ == "__main__":

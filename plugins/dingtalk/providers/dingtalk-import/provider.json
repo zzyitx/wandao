@@ -5,13 +5,13 @@
   "name": "钉钉文档",
   "title": "本地文件导入钉钉文档",
   "navLabel": "钉钉文档导入",
-  "description": "导入本地 Markdown、TXT、Word、Excel 和 XMind，默认保留目录层级并补全 Markdown 本地图片。",
+  "description": "导入本地 Markdown、TXT、Word、Excel（.xls/.xlsx）、CSV/TSV 表格和 XMind，默认保留目录层级并补全 Markdown 本地图片。",
   "type": "automation",
   "group": "import",
   "trustLevel": "official",
   "status": "experimental",
   "homepage": "https://docs.dingtalk.com/",
-  "tags": ["导入", "钉钉文档", "目录", "Markdown", "图片", "Word", "Excel"],
+  "tags": ["导入", "钉钉文档", "目录", "Markdown", "图片", "Word", "Excel", "CSV", "表格"],
   "capabilities": {
     "export": false,
     "import": true,
@@ -32,7 +32,7 @@
       "name": "first_import_steps",
       "label": "首次导入步骤",
       "type": "notice",
-      "markdown": "### 推荐按此顺序操作\n\n1. 点击“登录并保存会话”，在弹出的钉钉网页完成登录。\n2. 粘贴**目标目录链接**，点击“检测目标目录”。\n3. 选择本地待导入目录，先点击“生成导入计划”核对层级、文件类型和图片提示。\n4. 用“单篇导入测试”确认效果，再执行批量导入。\n\nMarkdown 的本地图片会作为临时资源上传并写入文档；图片必须位于本次导入目录内。PDF、PPT 等不能导入为钉钉在线文档的文件会在计划中明确列出，不会被伪装成成功。"
+      "markdown": "### 推荐按此顺序操作\n\n1. 点击“登录并保存会话”，在弹出的钉钉网页完成登录。\n2. 粘贴**目标目录链接**，点击“检测目标目录”。\n3. 选择本地待导入目录，先点击“生成导入计划”核对层级、文件类型和图片提示。\n4. 用“单篇导入测试”确认效果，再执行批量导入。\n\nExcel（`.xls` / `.xlsx`）会导入为钉钉在线表格；`.csv` / `.tsv` 表格会在本地自动转换为标准 `.xlsx` 后导入为钉钉在线表格。Markdown 的本地图片会作为临时资源上传并写入文档；图片必须位于本次导入目录内。PDF、PPT 等不能导入为钉钉在线文档的文件会在计划中明确列出，不会被伪装成成功。"
     },
     {
       "name": "target_url",
@@ -79,6 +79,15 @@
       "default": false,
       "advanced": true,
       "actions": ["importOne", "import"]
+    },
+    {
+      "name": "keep_number_prefix",
+      "label": "保留文件名和目录名中的序号前缀（如 01-、56-）",
+      "type": "checkbox",
+      "arg": "--keep-number-prefix",
+      "default": false,
+      "advanced": true,
+      "actions": ["plan", "importOne", "import"]
     },
     {
       "name": "require_images",

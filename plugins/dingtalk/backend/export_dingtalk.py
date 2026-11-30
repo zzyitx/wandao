@@ -16,6 +16,7 @@ if str(_REPO_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_REPO_ROOT))
 
 import argparse
+import ast
 import base64
 import hashlib
 import html
@@ -223,6 +224,24 @@ def parse_dingtalk_url(value: str) -> urllib.parse.ParseResult:
     return parsed
 
 
+def alternate_dingtalk_url(value: str) -> str | None:
+    parsed = parse_dingtalk_url(value)
+    host = (parsed.hostname or "").lower()
+    if host == "alidocs.dingtalk.com":
+        alt_host = "docs.dingtalk.com"
+    elif host == "docs.dingtalk.com":
+        alt_host = "alidocs.dingtalk.com"
+    else:
+        return None
+    netloc = f"{alt_host}:{parsed.port}" if parsed.port else alt_host
+    return urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+
+
+def is_dingtalk_auth_error(exc: Exception) -> bool:
+    text = str(exc or "")
+    return "钉钉登录已失效" in text or "HTTP 401" in text or "52600001" in text
+
+
 def parse_source_url(value: str) -> str:
     parsed = parse_dingtalk_url(value)
     match = re.search(r"/i/nodes/([^/?#]+)", parsed.path)
@@ -240,37 +259,135 @@ def parse_space_url(value: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _url_host_and_path(value: str) -> tuple[str, str]:
+    parsed = urllib.parse.urlparse(str(value or ""))
+    return (parsed.hostname or "").lower(), parsed.path.rstrip("/")
+
+
+def format_cdp_error(exc: Exception, method: str = "") -> str:
+    raw = str(exc or "").strip()
+    prefix = "Page evaluation failed: "
+    if raw.startswith(prefix):
+        try:
+            details = ast.literal_eval(raw[len(prefix):])
+        except (SyntaxError, ValueError):
+            details = None
+        if isinstance(details, dict):
+            exception_obj = details.get("exception")
+            description = str(exception_obj.get("description") or "") if isinstance(exception_obj, dict) else ""
+            first_line = description.splitlines()[0].strip() if description else ""
+            text = str(details.get("text") or "").strip()
+            candidate = first_line or text
+            candidate = re.sub(r"^(?:Uncaught\s*(?:\(in promise\)\s*)?)?(?:[A-Za-z]*Error:\s*)+", "", candidate).strip()
+            if candidate:
+                return f"{candidate}（接口：{method}）" if method else candidate
+    return raw
+
+
 def page_for_dingtalk(port: int, preferred_url: str = "") -> dict[str, Any] | None:
     pages = http_json(f"http://127.0.0.1:{port}/json/list", timeout=5)
-    preferred = urllib.parse.urlparse(preferred_url)
-    preferred_host = (preferred.hostname or "").lower()
-    preferred_path = preferred.path.rstrip("/")
+    preferred_host, preferred_path = _url_host_and_path(preferred_url)
+    page_targets = [page for page in pages if isinstance(page, dict) and page.get("type") == "page"]
     if preferred_host in SUPPORTED_HOSTS:
-        for page in pages:
-            url = urllib.parse.urlparse(str(page.get("url") or ""))
-            if page.get("type") != "page" or (url.hostname or "").lower() != preferred_host:
-                continue
-            if preferred_path and url.path.rstrip("/") == preferred_path:
+        if preferred_path:
+            for page in page_targets:
+                host, path = _url_host_and_path(str(page.get("url") or ""))
+                if host == preferred_host and path == preferred_path:
+                    return page
+        for page in page_targets:
+            host, path = _url_host_and_path(str(page.get("url") or ""))
+            if host == preferred_host and path.startswith("/i/"):
                 return page
-    for page in pages:
-        url = str(page.get("url") or "")
-        if page.get("type") == "page" and any(host in url for host in SUPPORTED_HOSTS):
+    for page in page_targets:
+        host, path = _url_host_and_path(str(page.get("url") or ""))
+        if host in SUPPORTED_HOSTS and path.startswith("/i/"):
+            return page
+    if preferred_host in SUPPORTED_HOSTS:
+        for page in page_targets:
+            host, _path = _url_host_and_path(str(page.get("url") or ""))
+            if host == preferred_host:
+                return page
+    for page in page_targets:
+        host, _path = _url_host_and_path(str(page.get("url") or ""))
+        if host in SUPPORTED_HOSTS:
             return page
     return None
 
 
 def open_dingtalk_target(cdp: CDPClient, target_url: str) -> None:
     """Navigate an existing plugin browser to the requested DingTalk page."""
-    expected_host = (parse_dingtalk_url(target_url).hostname or "").lower()
+    expected = parse_dingtalk_url(target_url)
+    expected_host = (expected.hostname or "").lower()
+    expected_path = expected.path.rstrip("/")
+    state_expression = (
+        "({ host: location.hostname, pathname: location.pathname, "
+        "readyState: document.readyState, navToken: window.__wandaoNavToken || '' })"
+    )
+    try:
+        current = cdp.evaluate(state_expression, timeout=5)
+    except ExportError:
+        current = None
+    if isinstance(current, dict):
+        current_host = str(current.get("host") or "").lower()
+        current_path_raw = current.get("pathname")
+        current_ready = str(current.get("readyState") or "")
+        if (
+            current_host == expected_host
+            and isinstance(current_path_raw, str)
+            and current_path_raw.rstrip("/") == expected_path
+            and current_ready in {"interactive", "complete"}
+        ):
+            return
+    nav_token = f"nav-{time.time_ns()}"
+    try:
+        cdp.evaluate(f"window.__wandaoNavToken = {js_string(nav_token)}; true", timeout=5)
+    except ExportError:
+        pass
     cdp.navigate(target_url)
-    state_expression = "({ host: location.hostname, readyState: document.readyState })"
     for _ in range(30):
-        state = cdp.evaluate(state_expression, timeout=5)
+        try:
+            state = cdp.evaluate(state_expression, timeout=5)
+        except ExportError:
+            time.sleep(0.3)
+            continue
         if isinstance(state, dict) and str(state.get("host") or "").lower() == expected_host:
-            if str(state.get("readyState") or "") in {"interactive", "complete"}:
+            if (
+                str(state.get("readyState") or "") in {"interactive", "complete"}
+                and str(state.get("navToken") or "") != nav_token
+            ):
                 return
         time.sleep(0.5)
     raise ExportError("钉钉目标页面打开超时，请确认浏览器中能正常打开该链接后重试。")
+
+
+def ensure_dingtalk_login_page(args: argparse.Namespace, cdp: CDPClient) -> CDPClient:
+    """Ensure the CDP handle points to an authenticated DingTalk docs tab after login."""
+    if not hasattr(cdp, "evaluate"):
+        return cdp
+    try:
+        state = cdp.evaluate("({ host: location.hostname, pathname: location.pathname })", timeout=5)
+    except ExportError:
+        state = None
+    current_host = str(state.get("host") or "").lower() if isinstance(state, dict) else ""
+    if current_host in SUPPORTED_HOSTS:
+        return cdp
+    page = None
+    try:
+        page = page_for_dingtalk(args.port, ENTRY_URL)
+    except Exception:  # noqa: BLE001 - fall back to navigating the existing tab.
+        page = None
+    if page and page.get("webSocketDebuggerUrl"):
+        switched = CDPClient(str(page["webSocketDebuggerUrl"]))
+        switched.connect()
+        switched.send("Runtime.enable")
+        switched.send("Page.enable")
+        try:
+            cdp.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return switched
+    open_dingtalk_target(cdp, ENTRY_URL)
+    return cdp
 
 
 def connect_dingtalk_browser(args: argparse.Namespace, initial_url: str = ENTRY_URL) -> tuple[CDPClient, subprocess.Popen[Any] | None]:
@@ -306,8 +423,14 @@ DINGTALK_HELPER_JS = r"""
   // Bump this protocol whenever the helper behavior changes.  The plugin
   // browser stays alive between actions, so keeping the old helper version
   // would silently bypass a newly installed timeout or safety fix.
-  if (window.__wandaoDingTalk && window.__wandaoDingTalk.version === 5) return true;
+  if (window.__wandaoDingTalk && window.__wandaoDingTalk.version === 6) return true;
   const base = location.origin;
+  const SUPPORTED_HOSTS = new Set(['docs.dingtalk.com', 'alidocs.dingtalk.com']);
+  const TOKEN_CACHE_TTL_MS = 120000;
+  let cachedToken = '';
+  let tokenExpiresAt = 0;
+  let cachedCorpId = '';
+  const safeText = (value) => String(value == null ? '' : value).replace(/https?:\/\/[^\s'"]+/g, '[链接已隐藏]').slice(0, 200);
   const fetchWithTimeout = async (url, options = {}, timeoutMs = 45000) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -353,34 +476,83 @@ DINGTALK_HELPER_JS = r"""
       clearTimeout(timer);
     }
   };
-  const requestJson = async (path, options = {}, timeoutMs = 45000) => {
-    const { payload: tokenPayload } = await fetchJsonWithTimeout(
+  const isAuthFailure = (status, payload) => {
+    if (status === 401) return true;
+    const text = safeText(payload && (payload.errorCode || payload.code || payload.errorMessage || payload.message));
+    return /unauth|not.?login|invalid.?token|token.?expired|access.?token|未登录|失效|过期/i.test(text);
+  };
+  const fetchAccessToken = async (forceRefresh = false) => {
+    const host = String(location.hostname || '').toLowerCase();
+    if (!SUPPORTED_HOSTS.has(host)) {
+      throw new Error(`当前页面位于 ${location.origin}（非钉钉文档域），请切换到已登录的钉钉文档页面后重试。`);
+    }
+    if (!forceRefresh && cachedToken && Date.now() < tokenExpiresAt) {
+      return { token: cachedToken, fromCache: true };
+    }
+    const { response: tokenResponse, payload: tokenPayload } = await fetchJsonWithTimeout(
       '/portal/api/v1/token/getAccessToken', { method: 'POST', credentials: 'include' }, 30000
     );
-    const token = tokenPayload && tokenPayload.data && tokenPayload.data.accessToken;
-    if (!token) throw new Error('钉钉登录已失效，请重新登录并保存会话。');
-    const headers = Object.assign({}, options.headers || {}, { 'A-Token': token });
-    let corpId = (document.cookie.match(/(?:^|;\s*)portal_corp_id=([^;]+)/) || [])[1] || '';
-    if (!corpId) {
-      const { payload: userPayload } = await fetchJsonWithTimeout(
-        '/api/users/getUserInfo', { method: 'POST', credentials: 'include', headers }, 30000
-      );
-      const orgs = (userPayload.data && (userPayload.data.orgs || userPayload.data.orgDTOList)) || [];
-      const main = orgs.find((item) => item && item.isMainOrg) || orgs[0] || {};
-      corpId = main.corpId || main.id || '';
+    const data = (tokenPayload && tokenPayload.data) || {};
+    const token = data.accessToken;
+    if (!token) {
+      cachedToken = '';
+      tokenExpiresAt = 0;
+      const code = safeText(tokenPayload && (tokenPayload.errorCode || tokenPayload.code || ''));
+      const msg = safeText(tokenPayload && (tokenPayload.errorMessage || tokenPayload.message || ''));
+      const detail = [code, msg].filter(Boolean).join(': ');
+      const suffix = detail ? `, ${detail}` : '';
+      if (tokenResponse.status === 429 || /rate.?limit|too.?many|frequen|限流|频繁/i.test(detail)) {
+        throw new Error(`钉钉请求频率过高（HTTP ${tokenResponse.status}${suffix}），触发临时限流，请稍后重试。`);
+      }
+      if (tokenResponse.status >= 500) {
+        throw new Error(`钉钉服务暂时不可用（HTTP ${tokenResponse.status}${suffix}），请稍后重试。`);
+      }
+      throw new Error(`钉钉登录已失效，请重新登录并保存会话。（域名=${host}, HTTP ${tokenResponse.status}${suffix}）`);
     }
-    if (corpId) headers['corp-id'] = decodeURIComponent(corpId);
+    const rawExpiresIn = Number(data.expiresIn || data.expireIn || 0);
+    const ttlMs = Number.isFinite(rawExpiresIn) && rawExpiresIn >= 30
+      ? Math.min(TOKEN_CACHE_TTL_MS, Math.max(30000, Math.floor(rawExpiresIn * 500)))
+      : TOKEN_CACHE_TTL_MS;
+    cachedToken = String(token);
+    tokenExpiresAt = Date.now() + ttlMs;
+    return { token: cachedToken, fromCache: false };
+  };
+  const resolveCorpId = async (token) => {
+    const cookieCorpId = (document.cookie.match(/(?:^|;\s*)portal_corp_id=([^;]+)/) || [])[1] || '';
+    if (cookieCorpId) {
+      cachedCorpId = decodeURIComponent(cookieCorpId);
+      return cachedCorpId;
+    }
+    if (cachedCorpId) return cachedCorpId;
+    const { payload: userPayload } = await fetchJsonWithTimeout(
+      '/api/users/getUserInfo', { method: 'POST', credentials: 'include', headers: { 'A-Token': token } }, 30000
+    );
+    const orgs = (userPayload.data && (userPayload.data.orgs || userPayload.data.orgDTOList)) || [];
+    const main = orgs.find((item) => item && item.isMainOrg) || orgs[0] || {};
+    cachedCorpId = String(main.corpId || main.id || '');
+    return cachedCorpId;
+  };
+  const requestJson = async (path, options = {}, timeoutMs = 45000, allowRetry = true) => {
+    const { token, fromCache } = await fetchAccessToken(!allowRetry);
+    const headers = Object.assign({}, options.headers || {}, { 'A-Token': token });
+    const corpId = await resolveCorpId(token);
+    if (corpId) headers['corp-id'] = corpId;
     const { response, payload } = await fetchJsonWithTimeout(
       base + path, Object.assign({ credentials: 'include' }, options, { headers }), timeoutMs
     );
     if (!response.ok || !payload.isSuccess) {
+      if (allowRetry && fromCache && isAuthFailure(response.status, payload)) {
+        cachedToken = '';
+        tokenExpiresAt = 0;
+        return requestJson(path, options, timeoutMs, false);
+      }
       const message = (payload && (payload.message || payload.errorMessage || payload.errorCode)) || `HTTP ${response.status}`;
       throw new Error(String(message));
     }
     return payload.data || {};
   };
   const api = {
-    version: 5,
+    version: 6,
     profile: async () => {
       const data = await requestJson('/api/users/getUserInfo', { method: 'POST' });
       const user = data.user || {};
@@ -418,9 +590,15 @@ def install_helper(cdp: CDPClient) -> None:
 
 
 def call_helper(cdp: CDPClient, method: str, *args: Any, timeout: int = 60) -> Any:
-    install_helper(cdp)
-    expression = f"window.__wandaoDingTalk[{js_string(method)}](...{js_string(list(args))})"
-    result = cdp.evaluate(expression, timeout=timeout)
+    try:
+        install_helper(cdp)
+        expression = f"window.__wandaoDingTalk[{js_string(method)}](...{js_string(list(args))})"
+        result = cdp.evaluate(expression, timeout=timeout)
+    except ExportError as exc:
+        formatted = format_cdp_error(exc, method)
+        if formatted != str(exc):
+            raise ExportError(formatted) from exc
+        raise
     if not isinstance(result, dict):
         raise ExportError("钉钉网页没有返回有效数据，请重新登录后重试。")
     return result
@@ -601,8 +779,18 @@ def root_entry(cdp: CDPClient, source_url: str, args: argparse.Namespace) -> Din
     user wants a folder or the whole knowledge base.  The non-default scopes
     are explicit opt-ins so that scanning/exporting never widens by surprise.
     """
-    selected_id = resolve_space_root_uuid(cdp, source_url) if parse_space_url(source_url) else parse_source_url(source_url)
-    selected = entry_from_raw(call_helper(cdp, "info", selected_id))
+    active_url = source_url
+    try:
+        selected_id = resolve_space_root_uuid(cdp, active_url) if parse_space_url(active_url) else parse_source_url(active_url)
+        selected = entry_from_raw(call_helper(cdp, "info", selected_id))
+    except ExportError as exc:
+        alt_url = alternate_dingtalk_url(active_url) if is_dingtalk_auth_error(exc) and hasattr(cdp, "navigate") else None
+        if not alt_url:
+            raise
+        open_dingtalk_target(cdp, alt_url)
+        active_url = alt_url
+        selected_id = resolve_space_root_uuid(cdp, active_url) if parse_space_url(active_url) else parse_source_url(active_url)
+        selected = entry_from_raw(call_helper(cdp, "info", selected_id))
     scope = str(getattr(args, "document_scope", "selected") or "selected")
     if scope in {"parent-folder", "library-root"} and not selected.is_folder and selected.parent_uuid:
         root = entry_from_raw(call_helper(cdp, "info", selected.parent_uuid))
@@ -854,14 +1042,24 @@ class DingMarkdownRenderer:
 
 
 def document_payload(cdp: CDPClient, entry: DingEntry, args: argparse.Namespace) -> dict[str, Any]:
-    if not entry.key or not entry.doc_key:
+    def _fetch(current: DingEntry) -> dict[str, Any]:
+        if not current.key or not current.doc_key:
+            throttle_request(args)
+            current = entry_from_raw(call_helper(cdp, "info", current.uuid))
+        if not current.key:
+            raise ExportError("钉钉文档缺少 dentryKey，无法读取正文。")
         throttle_request(args)
-        fresh = entry_from_raw(call_helper(cdp, "info", entry.uuid))
-        entry = fresh
-    if not entry.key:
-        raise ExportError("钉钉文档缺少 dentryKey，无法读取正文。")
-    throttle_request(args)
-    return call_helper(cdp, "content", entry.key, entry.doc_key, timeout=DOCUMENT_REQUEST_TIMEOUT_SECONDS + 10)
+        return call_helper(cdp, "content", current.key, current.doc_key, timeout=DOCUMENT_REQUEST_TIMEOUT_SECONDS + 10)
+
+    try:
+        return _fetch(entry)
+    except ExportError as exc:
+        source_url = str(getattr(args, "source_url", "") or "").strip()
+        alt_url = alternate_dingtalk_url(source_url) if source_url and is_dingtalk_auth_error(exc) and hasattr(cdp, "navigate") else None
+        if not alt_url:
+            raise
+        open_dingtalk_target(cdp, alt_url)
+        return _fetch(entry)
 
 
 def asset_extension(content_type: str, source: str) -> str:
@@ -1023,8 +1221,13 @@ def select_entries(entries: list[DingEntry], selected_ids: set[str]) -> list[Din
     return selected
 
 
-def save_auth_summary(args: argparse.Namespace, cdp: CDPClient) -> dict[str, Any]:
-    profile = call_helper(cdp, "profile")
+def save_auth_summary(
+    args: argparse.Namespace,
+    cdp: CDPClient,
+    *,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    resolved_profile = profile if isinstance(profile, dict) else call_helper(cdp, "profile")
     auth_file = auth_path_from_args(args)
     write_private_json(
         auth_file,
@@ -1032,11 +1235,11 @@ def save_auth_summary(args: argparse.Namespace, cdp: CDPClient) -> dict[str, Any
             "version": 1,
             "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "profileDir": str(Path(args.profile_dir).expanduser().resolve() if args.profile_dir else default_profile_path()),
-            "displayName": str(profile.get("displayName") or ""),
+            "displayName": str(resolved_profile.get("displayName") or ""),
             "loggedIn": True,
         },
     )
-    return {"authFile": str(auth_file), "displayName": str(profile.get("displayName") or "")}
+    return {"authFile": str(auth_file), "displayName": str(resolved_profile.get("displayName") or "")}
 
 
 def run_login(args: argparse.Namespace) -> dict[str, Any]:
@@ -1050,6 +1253,7 @@ def run_login(args: argparse.Namespace) -> dict[str, Any]:
             last_error = ""
             while time.time() < deadline:
                 try:
+                    cdp = ensure_dingtalk_login_page(args, cdp)
                     return save_auth_summary(args, cdp)
                 except Exception as exc:  # noqa: BLE001 - user may still be completing login.
                     last_error = str(exc)
@@ -1061,6 +1265,7 @@ def run_login(args: argparse.Namespace) -> dict[str, Any]:
         # to that result and make the host reject a successful login.
         input()
         check_stopped(args)
+        cdp = ensure_dingtalk_login_page(args, cdp)
         summary = save_auth_summary(args, cdp)
         return finalize_report(
             {"platform": "dingtalk", "loggedIn": True, **summary},
