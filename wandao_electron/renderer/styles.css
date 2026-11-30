@@ -3119,13 +3119,18 @@ body.markdown-reader-mode .tool-heading {
   text-align: center;
 }
 
+.toc-actions .btn-secondary {
+  min-height: 36px;
+  padding: 7px 13px;
+}
+
 .toc-item {
   position: relative;
   display: flex;
   width: 100%;
   min-height: 40px;
   align-items: center;
-  gap: 9px;
+  gap: 6px;
   padding: 7px 10px 7px calc(10px + var(--toc-indent, 0px));
   border: 0;
   border-radius: 10px;
@@ -3156,8 +3161,67 @@ body.markdown-reader-mode .tool-heading {
   border-top: 1px solid var(--border);
 }
 
-.toc-item:hover:not(:disabled) {
+.toc-item:hover:not(.toc-item-empty) {
   background: var(--surface-raise);
+}
+
+.toc-toggle {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  flex: 0 0 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.toc-toggle:hover:not(:disabled) {
+  background: var(--border);
+  color: var(--text);
+}
+
+.toc-toggle-icon {
+  display: inline-block;
+  line-height: 1;
+}
+
+.toc-toggle-spacer {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+}
+
+.toc-select {
+  display: flex;
+  min-width: 0;
+  min-height: 26px;
+  flex: 1;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+}
+
+.toc-select:disabled {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-disabled);
+  cursor: not-allowed;
 }
 
 .toc-box {

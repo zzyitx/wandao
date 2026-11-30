@@ -5887,7 +5887,7 @@ function applyActionUpdates(provider, action, data) {
 function initializeManifestProviderHandlers(provider, actions, fields) {
   if (provider.capabilities?.scanToc) {
     if (!tocStates[provider.id]) {
-      tocStates[provider.id] = { loaded: false, nodes: [], selected: new Set() };
+      tocStates[provider.id] = { loaded: false, nodes: [], selected: new Set(), collapsed: new Set() };
     }
     initializeTocInteraction(provider.id);
   }
@@ -5995,7 +5995,8 @@ function initializeManifestProviderHandlers(provider, actions, fields) {
             tocStates[provider.id] = {
               loaded: true,
               nodes,
-              selected: new Set(selectableTocIds(nodes))
+              selected: new Set(selectableTocIds(nodes)),
+              collapsed: new Set()
             };
             renderToc(provider.id);
             log(`目录读取完成：共 ${selectableTocIds(nodes).length} 篇，默认已全选。`, 'success');
@@ -7538,7 +7539,7 @@ function ensureTocSelector(toolId) {
   if (config.capabilities?.scanToc === false) return;
 
   if (!tocStates[toolId]) {
-    tocStates[toolId] = { loaded: false, nodes: [], selected: new Set() };
+    tocStates[toolId] = { loaded: false, nodes: [], selected: new Set(), collapsed: new Set() };
   }
 
   const panel = document.querySelector('#content-area .tool-panel');
@@ -7565,6 +7566,8 @@ function ensureTocSelector(toolId) {
           <p id="${toolId}-toc-status">目录：未读取，未读取时默认导出全部。</p>
         </div>
         <div class="toc-actions">
+          <button class="btn-secondary" id="${toolId}-toc-expand-all" type="button" disabled>全部展开</button>
+          <button class="btn-secondary" id="${toolId}-toc-collapse-all" type="button" disabled>全部折叠</button>
           <button class="btn-secondary" id="${toolId}-toc-all" type="button">全选</button>
           <button class="btn-secondary" id="${toolId}-toc-none" type="button">全不选</button>
           <button class="btn-secondary" id="${toolId}-toc-invert" type="button">反选</button>
@@ -7573,25 +7576,15 @@ function ensureTocSelector(toolId) {
       <div class="toc-list" id="${toolId}-toc-list">
         <div class="toc-empty">先点击“读取目录”，再选择要导出的内容。</div>
       </div>
-      <p class="helper-note">读取目录后，只会导出已勾选的文档；点击文件夹可批量切换其下所有文档。</p>
+      <p class="helper-note">读取目录后，只会导出已勾选的文档；点击目录左侧箭头可收起/展开层级，点击文件夹可批量切换其下所有文档。</p>
     `;
     panel.insertBefore(section, actionSection);
   }
 
-  document.getElementById(`${toolId}-toc-all`)?.addEventListener('click', () => setAllTocSelected(toolId, true));
-  document.getElementById(`${toolId}-toc-none`)?.addEventListener('click', () => setAllTocSelected(toolId, false));
-  document.getElementById(`${toolId}-toc-invert`)?.addEventListener('click', () => invertTocSelection(toolId));
-  document.getElementById(`${toolId}-toc-list`)?.addEventListener('click', (event) => {
-    const item = event.target.closest('[data-node-id]');
-    if (item) toggleTocNode(toolId, item.dataset.nodeId);
-  });
-
-  if (tocStates[toolId]?.loaded) {
-    renderToc(toolId);
-  }
+  initializeTocInteraction(toolId);
 }
 
-function renderTocShell(toolId, note = '读取目录后，只会处理已勾选的文档；点击文件夹可批量切换其下所有文档。') {
+function renderTocShell(toolId, note = '读取目录后，只会处理已勾选的文档；点击目录左侧箭头可收起/展开层级，点击文件夹可批量切换其下所有文档。') {
   return `
     <section class="toc-section" id="${toolId}-toc-section">
       <div class="toc-header">
@@ -7600,6 +7593,8 @@ function renderTocShell(toolId, note = '读取目录后，只会处理已勾选�
           <p id="${toolId}-toc-status">目录：未读取，未读取时默认处理全部。</p>
         </div>
         <div class="toc-actions">
+          <button class="btn-secondary" id="${toolId}-toc-expand-all" type="button" disabled>全部展开</button>
+          <button class="btn-secondary" id="${toolId}-toc-collapse-all" type="button" disabled>全部折叠</button>
           <button class="btn-secondary" id="${toolId}-toc-all" type="button">全选</button>
           <button class="btn-secondary" id="${toolId}-toc-none" type="button">全不选</button>
           <button class="btn-secondary" id="${toolId}-toc-invert" type="button">反选</button>
@@ -7614,13 +7609,21 @@ function renderTocShell(toolId, note = '读取目录后，只会处理已勾选�
 }
 
 function initializeTocInteraction(toolId) {
+  document.getElementById(`${toolId}-toc-expand-all`)?.addEventListener('click', () => setAllTocCollapsed(toolId, false));
+  document.getElementById(`${toolId}-toc-collapse-all`)?.addEventListener('click', () => setAllTocCollapsed(toolId, true));
   document.getElementById(`${toolId}-toc-all`)?.addEventListener('click', () => setAllTocSelected(toolId, true));
   document.getElementById(`${toolId}-toc-none`)?.addEventListener('click', () => setAllTocSelected(toolId, false));
   document.getElementById(`${toolId}-toc-invert`)?.addEventListener('click', () => invertTocSelection(toolId));
   document.getElementById(`${toolId}-toc-list`)?.addEventListener('click', (event) => {
+    const toggle = event.target.closest('[data-toc-toggle]');
+    if (toggle) {
+      toggleTocCollapse(toolId, toggle.dataset.tocToggle);
+      return;
+    }
     const item = event.target.closest('[data-node-id]');
     if (item) toggleTocNode(toolId, item.dataset.nodeId);
   });
+  syncTocCollapseControls(toolId);
   if (tocStates[toolId]?.loaded) {
     renderToc(toolId);
   }
@@ -7987,15 +7990,18 @@ function tocNodeMaps(nodes) {
 }
 
 function descendantExportIds(nodes, nodeId) {
-  const { children } = tocNodeMaps(nodes);
+  const { byId, children } = tocNodeMaps(nodes);
   const result = [];
+  const visited = new Set([nodeId]);
   const visit = (id) => {
     (children.get(id) || []).forEach((child) => {
+      if (visited.has(child.nodeId)) return;
+      visited.add(child.nodeId);
       if (child.selectable && child.exportId) result.push(child.exportId);
       visit(child.nodeId);
     });
   };
-  const node = nodes.find((item) => item.nodeId === nodeId);
+  const node = byId.get(nodeId);
   if (node?.selectable && node.exportId) result.push(node.exportId);
   visit(nodeId);
   return result;
@@ -8003,6 +8009,82 @@ function descendantExportIds(nodes, nodeId) {
 
 function selectableTocIds(nodes) {
   return nodes.filter((node) => node.selectable && node.exportId).map((node) => node.exportId);
+}
+
+function tocCollapsedSet(state) {
+  if (!(state.collapsed instanceof Set)) {
+    state.collapsed = new Set();
+  }
+  return state.collapsed;
+}
+
+function expandableTocNodeIds(nodes) {
+  if (typeof window !== 'undefined' && window.WandaoTocBrowser?.expandableNodeIds) {
+    return window.WandaoTocBrowser.expandableNodeIds(nodes);
+  }
+  const { children } = tocNodeMaps(nodes);
+  return Array.from(children.entries())
+    .filter(([nodeId, childNodes]) => Boolean(nodeId) && childNodes.length > 0)
+    .map(([nodeId]) => nodeId);
+}
+
+function syncTocCollapseControls(toolId) {
+  const expandButton = document.getElementById(`${toolId}-toc-expand-all`);
+  const collapseButton = document.getElementById(`${toolId}-toc-collapse-all`);
+  if (!expandButton && !collapseButton) return;
+
+  const state = tocStates[toolId];
+  const expandableIds = state?.loaded ? expandableTocNodeIds(state.nodes) : [];
+  const collapsed = state?.loaded ? tocCollapsedSet(state) : new Set();
+  const collapsedCount = expandableIds.filter((id) => collapsed.has(id)).length;
+  const hasExpandable = expandableIds.length > 0;
+  const noLevelsTitle = state?.loaded ? '当前目录没有可折叠层级' : '请先点击“读取目录”';
+
+  if (expandButton) {
+    expandButton.disabled = !hasExpandable || collapsedCount === 0;
+    if (!hasExpandable) {
+      expandButton.title = noLevelsTitle;
+    } else if (collapsedCount === 0) {
+      expandButton.title = '当前已全部展开';
+    } else {
+      expandButton.removeAttribute?.('title');
+    }
+  }
+  if (collapseButton) {
+    collapseButton.disabled = !hasExpandable || collapsedCount === expandableIds.length;
+    if (!hasExpandable) {
+      collapseButton.title = noLevelsTitle;
+    } else if (collapsedCount === expandableIds.length) {
+      collapseButton.title = '当前已全部折叠';
+    } else {
+      collapseButton.removeAttribute?.('title');
+    }
+  }
+}
+
+function toggleTocCollapse(toolId, nodeId) {
+  const state = tocStates[toolId];
+  if (!state?.loaded || !nodeId) return;
+  const { children } = tocNodeMaps(state.nodes);
+  if (!(children.get(nodeId) || []).length) return;
+  const collapsed = tocCollapsedSet(state);
+  if (collapsed.has(nodeId)) {
+    collapsed.delete(nodeId);
+  } else {
+    collapsed.add(nodeId);
+  }
+  renderToc(toolId);
+}
+
+function setAllTocCollapsed(toolId, shouldCollapse) {
+  const state = tocStates[toolId];
+  if (!state?.loaded) {
+    notifyUser('请先点击“读取目录”。', 'warn');
+    return;
+  }
+  const expandableIds = expandableTocNodeIds(state.nodes);
+  state.collapsed = new Set(shouldCollapse ? expandableIds : []);
+  renderToc(toolId);
 }
 
 function setAllTocSelected(toolId, selected) {
@@ -8062,27 +8144,62 @@ function renderToc(toolId) {
   const status = document.getElementById(`${toolId}-toc-status`);
   if (!list || !status || !state?.loaded) return;
 
-  const { children } = tocNodeMaps(state.nodes);
+  const { byId, children } = tocNodeMaps(state.nodes);
+  const collapsed = tocCollapsedSet(state);
   const allIds = selectableTocIds(state.nodes);
+  const descendantCache = new Map();
+  const getDescendantIds = (nodeId) => {
+    if (descendantCache.has(nodeId)) return descendantCache.get(nodeId);
+    const result = [];
+    const visited = new Set([nodeId]);
+    const current = byId.get(nodeId);
+    if (current?.selectable && current.exportId) result.push(current.exportId);
+    const visit = (id) => {
+      (children.get(id) || []).forEach((child) => {
+        if (visited.has(child.nodeId)) return;
+        visited.add(child.nodeId);
+        if (child.selectable && child.exportId) result.push(child.exportId);
+        visit(child.nodeId);
+      });
+    };
+    visit(nodeId);
+    descendantCache.set(nodeId, result);
+    return result;
+  };
+
   status.textContent = `目录：共 ${allIds.length} 篇，已选择 ${state.selected.size} 篇`;
+  const previousScrollTop = typeof list.scrollTop === 'number' ? list.scrollTop : null;
+  const activeToggleNodeId = typeof document !== 'undefined' ? document.activeElement?.dataset?.tocToggle : '';
 
   const renderNode = (node, depth) => {
-    const ids = descendantExportIds(state.nodes, node.nodeId);
+    const childNodes = children.get(node.nodeId) || [];
+    const hasChildren = childNodes.length > 0;
+    const isCollapsed = hasChildren && collapsed.has(node.nodeId);
+    const ids = getDescendantIds(node.nodeId);
     const selectedCount = ids.filter((id) => state.selected.has(id)).length;
     const checkClass = selectedCount === ids.length && ids.length ? 'checked' : (selectedCount ? 'partial' : '');
     const hasSelectableItems = ids.length > 0;
     const selectionAttributes = hasSelectableItems ? '' : ' disabled aria-disabled="true" title="该目录不包含可导出的文档"';
-    const count = node.selectable ? '' : (hasSelectableItems
+    const count = node.selectable && !hasChildren ? '' : (hasSelectableItems
       ? `<span class="toc-count">${selectedCount}/${ids.length}</span>`
       : `<span class="toc-count">无可导出文档</span>`);
-    const childHtml = (children.get(node.nodeId) || []).map((child) => renderNode(child, depth + 1)).join('');
+    const toggleLabel = `${isCollapsed ? '展开' : '收起'} ${node.title}`;
+    const toggleHtml = hasChildren
+      ? `<button class="toc-toggle${isCollapsed ? ' is-collapsed' : ''}" type="button" data-toc-toggle="${escapeHtml(node.nodeId)}" aria-expanded="${isCollapsed ? 'false' : 'true'}" aria-label="${escapeHtml(toggleLabel)}" title="${isCollapsed ? '展开层级' : '收起层级'}"><span class="toc-toggle-icon" aria-hidden="true">${isCollapsed ? '▸' : '▾'}</span></button>`
+      : '<span class="toc-toggle-spacer" aria-hidden="true"></span>';
+    const childHtml = hasChildren && !isCollapsed
+      ? childNodes.map((child) => renderNode(child, depth + 1)).join('')
+      : '';
     return `
-      <div class="toc-node">
-        <button class="toc-item toc-depth-${depth}${hasSelectableItems ? '' : ' toc-item-empty'}" type="button" data-node-id="${escapeHtml(node.nodeId)}" data-depth="${depth}"${selectionAttributes}>
-          <span class="toc-box ${checkClass}"></span>
-          <span class="toc-title">${escapeHtml(node.title)}</span>
-          ${count}
-        </button>
+      <div class="toc-node${isCollapsed ? ' is-collapsed' : ''}">
+        <div class="toc-item toc-depth-${depth}${hasSelectableItems ? '' : ' toc-item-empty'}" data-depth="${depth}">
+          ${toggleHtml}
+          <button class="toc-select" type="button" data-node-id="${escapeHtml(node.nodeId)}"${selectionAttributes}>
+            <span class="toc-box ${checkClass}"></span>
+            <span class="toc-title">${escapeHtml(node.title)}</span>
+            ${count}
+          </button>
+        </div>
         ${childHtml}
       </div>
     `;
@@ -8097,6 +8214,16 @@ function renderToc(toolId) {
     const indent = Number.isFinite(depth) && depth > 0 ? depth * 40 : 0;
     item.style.setProperty('--toc-indent', `${indent}px`);
   });
+  if (previousScrollTop !== null) {
+    list.scrollTop = previousScrollTop;
+  }
+  if (activeToggleNodeId && typeof list.querySelector === 'function') {
+    const selector = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? `[data-toc-toggle="${CSS.escape(activeToggleNodeId)}"]`
+      : '';
+    if (selector) list.querySelector(selector)?.focus?.();
+  }
+  syncTocCollapseControls(toolId);
 }
 
 function selectedTocArgs(toolId) {
@@ -8145,7 +8272,8 @@ async function handleScanToc(toolId) {
     tocStates[toolId] = {
       loaded: true,
       nodes,
-      selected: new Set(selectableTocIds(nodes))
+      selected: new Set(selectableTocIds(nodes)),
+      collapsed: new Set()
     };
     renderToc(toolId);
     log(`目录读取完成：共 ${selectableTocIds(nodes).length} 篇，默认已全选。`, 'success');
