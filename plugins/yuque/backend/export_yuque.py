@@ -27,9 +27,14 @@ from __future__ import annotations
 import sys as _sys
 from pathlib import Path as _Path
 
-_REPO_ROOT = _Path(__file__).resolve().parents[3]
-if str(_REPO_ROOT) not in _sys.path:
-    _sys.path.insert(0, str(_REPO_ROOT))
+_SCRIPT_DIR = _Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in _sys.path:
+    _sys.path.insert(0, str(_SCRIPT_DIR))
+_PARENTS = _Path(__file__).resolve().parents
+if len(_PARENTS) > 3 and (_PARENTS[3] / "wandao_core").is_dir():
+    _REPO_ROOT = _PARENTS[3]
+    if str(_REPO_ROOT) not in _sys.path:
+        _sys.path.insert(0, str(_REPO_ROOT))
 
 import argparse
 import hashlib
@@ -41,12 +46,12 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -76,6 +81,24 @@ from wandao_cli import extend_arg_list_from_file
 from wandao_core.credentials import write_private_json
 from wandao_core.document_links import direct_document_reference
 from wandao_core.report import finalize_report
+if __package__:
+    from .yuque_excel import (
+        MAX_LAKESHEET_DECOMPRESSED_BYTES,
+        MAX_WORKBOOK_CELL_BUDGET,
+        decompress_lakesheet_bytes,
+        lake_html_to_xlsx_bytes,
+        lakesheet_content_to_xlsx_bytes,
+        read_xlsx_custom_properties,
+    )
+else:
+    from yuque_excel import (
+        MAX_LAKESHEET_DECOMPRESSED_BYTES,
+        MAX_WORKBOOK_CELL_BUDGET,
+        decompress_lakesheet_bytes,
+        lake_html_to_xlsx_bytes,
+        lakesheet_content_to_xlsx_bytes,
+        read_xlsx_custom_properties,
+    )
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -85,6 +108,16 @@ DEFAULT_AUTH_FILE = ".yuque_auth.json"
 DEFAULT_BOOK_URL = ""
 MAX_RESOURCE_REDIRECTS = 3
 RESOURCE_REDIRECT_CODES = {301, 302, 303, 307, 308}
+EXPORT_FORMATS = ("markdown", "excel")
+EXPORT_INDEX_VERSION = 1
+EXPORT_INDEX_FILE = Path(".wandao") / "yuque-export-index.json"
+
+
+def normalize_export_format(value: Any) -> str:
+    raw = str(value or "markdown").strip().lower()
+    if raw in {"excel", "xlsx", "xls"}:
+        return "excel"
+    return "markdown"
 
 
 def default_auth_path() -> Path:
@@ -477,8 +510,23 @@ def _lakesheet_index(value: Any) -> int | None:
     return index if index >= 0 else None
 
 
-def lakesheet_sheet_to_markdown(sheet: dict[str, Any], fallback_name: str) -> str:
+def lakesheet_sheet_to_markdown(
+    sheet: dict[str, Any],
+    fallback_name: str,
+    *,
+    max_cells: int = MAX_WORKBOOK_CELL_BUDGET,
+) -> str:
     """Convert one decoded LakeSheet tab into a compact Markdown table."""
+    markdown, _ = _lakesheet_sheet_to_markdown_with_count(sheet, fallback_name, max_cells=max_cells)
+    return markdown
+
+
+def _lakesheet_sheet_to_markdown_with_count(
+    sheet: dict[str, Any],
+    fallback_name: str,
+    *,
+    max_cells: int = MAX_WORKBOOK_CELL_BUDGET,
+) -> tuple[str, int]:
     name = str(sheet.get("name") or fallback_name).strip() or fallback_name
     raw_data = sheet.get("data")
     cells: dict[tuple[int, int], str] = {}
@@ -494,14 +542,21 @@ def lakesheet_sheet_to_markdown(sheet: dict[str, Any], fallback_name: str) -> st
                 text = lakesheet_markdown_cell(cell)
                 if text:
                     cells[(row, column)] = text
+                    if len(cells) > max_cells:
+                        raise ExportError(f"语雀表格单元格数量超过安全上限（{max_cells}），已终止当前文档导出")
 
     if not cells:
-        return f"## {name}\n\n_（空表格）_"
+        return f"## {name}\n\n_（空表格）_", 0
 
     rows = [row for row, _ in cells]
     columns = [column for _, column in cells]
     first_row, last_row = min(rows), max(rows)
     first_column, last_column = min(columns), max(columns)
+    grid_cells = (last_row - first_row + 1) * (last_column - first_column + 1)
+    if grid_cells > max_cells:
+        raise ExportError(
+            f"语雀表格 Markdown 展开范围过大（需要 {grid_cells} 格，上限 {max_cells}），已终止当前文档导出"
+        )
     header = [cells.get((first_row, column), " ") or " " for column in range(first_column, last_column + 1)]
     output = [
         f"## {name}",
@@ -512,10 +567,16 @@ def lakesheet_sheet_to_markdown(sheet: dict[str, Any], fallback_name: str) -> st
     for row in range(first_row + 1, last_row + 1):
         values = [cells.get((row, column), "") for column in range(first_column, last_column + 1)]
         output.append("| " + " | ".join(values) + " |")
-    return "\n".join(output)
+    return "\n".join(output), grid_cells
 
 
-def lakesheet_content_to_markdown(content: Any, title: str) -> str:
+def lakesheet_content_to_markdown(
+    content: Any,
+    title: str,
+    *,
+    max_decompressed_bytes: int = MAX_LAKESHEET_DECOMPRESSED_BYTES,
+    max_cells: int = MAX_WORKBOOK_CELL_BUDGET,
+) -> str:
     """Decode Yuque's compressed `lakesheet` JSON and render every tab as Markdown."""
     if not isinstance(content, str) or not content:
         raise ExportError("语雀表格内容为空，无法导出")
@@ -531,12 +592,9 @@ def lakesheet_content_to_markdown(content: Any, title: str) -> str:
     except UnicodeEncodeError as exc:
         raise ExportError("语雀表格二进制编码异常，无法解压") from exc
     try:
-        decoded = zlib.decompress(compressed)
-    except zlib.error:
-        try:
-            decoded = zlib.decompress(compressed, -zlib.MAX_WBITS)
-        except zlib.error as exc:
-            raise ExportError("语雀表格数据解压失败") from exc
+        decoded = decompress_lakesheet_bytes(compressed, max_bytes=max_decompressed_bytes)
+    except ValueError as exc:
+        raise ExportError(str(exc)) from exc
     try:
         payload = json.loads(decoded.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -555,8 +613,15 @@ def lakesheet_content_to_markdown(content: Any, title: str) -> str:
     if not sheets:
         output.extend(["", "_（空表格）_"])
     else:
+        remaining_cells = max_cells
         for index, sheet in enumerate(sheets, start=1):
-            output.extend(["", lakesheet_sheet_to_markdown(sheet, f"Sheet{index}")])
+            table_md, used_cells = _lakesheet_sheet_to_markdown_with_count(
+                sheet,
+                f"Sheet{index}",
+                max_cells=remaining_cells,
+            )
+            remaining_cells = max(0, remaining_cells - used_cells)
+            output.extend(["", table_md])
     return "\n".join(output).rstrip() + "\n"
 
 
@@ -570,6 +635,32 @@ def fetch_doc_markdown(
     throttle_request(args)
     slug = doc["url"]
     title = doc.get("title") or "未命名"
+    export_format = normalize_export_format(getattr(args, "export_format", "markdown"))
+    want_excel = export_format == "excel"
+    comments_snippet = (
+        "let comments = [];"
+        "try {"
+        "  const cRes = await fetch(`/api/comments?commentable_type=Doc&commentable_id=${data.id}`);"
+        "  if (cRes.ok) {"
+        "    const cPayload = await cRes.json();"
+        "    if (Array.isArray(cPayload?.data)) comments = cPayload.data;"
+        "    else if (Array.isArray(cPayload?.data?.comments)) comments = cPayload.data.comments;"
+        "  }"
+        "} catch (_) { comments = []; }"
+        if want_excel
+        else ""
+    )
+    sheet_return = (
+        "if (isLakeSheet) { return { data: { ...metadata, content: data.content || data.body || '' }, isLakeSheet: true, comments, images: [], resources: [] }; }"
+        if want_excel
+        else "if (isLakeSheet) { return { data: { ...metadata, content: data.content || data.body || '' }, isLakeSheet: true, images: [], resources: [] }; }"
+    )
+    doc_return = (
+        f"const conv = ({YUQUE_CONVERTER_JS})(data.content || '', {js_string(title)});"
+        "return { data: metadata, rawContent: data.content || data.body || '', comments, ...conv };"
+        if want_excel
+        else f"const conv = ({YUQUE_CONVERTER_JS})(data.content || '', {js_string(title)});return {{ data: metadata, ...conv }};"
+    )
     expression = (
         "(async () => {"
         f"const url = '/api/docs/{slug}?include_contributors=true&include_like=true&include_hits=true"
@@ -590,9 +681,9 @@ def fetch_doc_markdown(
         "const metadata = { id: data.id, title: data.title, slug: data.slug, "
         "content_updated_at: data.content_updated_at, word_count: data.word_count, "
         "type: data.type, format: data.format, origin_format: data.origin_format };"
-        "if (isLakeSheet) { return { data: { ...metadata, content: data.content || data.body || '' }, isLakeSheet: true, images: [], resources: [] }; }"
-        f"const conv = ({YUQUE_CONVERTER_JS})(data.content || '', {js_string(title)});"
-        "return { data: metadata, ...conv };"
+        f"{comments_snippet}"
+        f"{sheet_return}"
+        f"{doc_return}"
         "})()"
     )
     value = cdp.evaluate(expression, timeout=120)
@@ -625,8 +716,18 @@ def fetch_doc_markdown(
     data = value["data"]
     if value.get("isLakeSheet") or is_lakesheet_document(data):
         sheet_title = str(data.get("title") or title)
+        clean_metadata = {k: v for k, v in data.items() if k != "content"}
+        if want_excel:
+            return {
+                "data": clean_metadata,
+                "isLakeSheet": True,
+                "sheetContent": data.get("content"),
+                "comments": value.get("comments") if isinstance(value.get("comments"), list) else [],
+                "images": [],
+                "resources": [],
+            }
         return {
-            "data": {key: value for key, value in data.items() if key != "content"},
+            "data": clean_metadata,
             "markdown": lakesheet_content_to_markdown(data.get("content"), sheet_title),
             "images": [],
             "resources": [],
@@ -984,6 +1085,7 @@ def localize_resources(
     referer: str | None = None,
     args: argparse.Namespace | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    local_ref_map: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, int], list[dict[str, str]]]:
     success = {"image": 0, "attachment": 0}
     failures: list[dict[str, str]] = []
@@ -1012,8 +1114,13 @@ def localize_resources(
             target = download_resource(url, target_dir, timeout, cookies, title, referer)
             local_ref = os.path.relpath(target, md_path.parent).replace("\\", "/")
             markdown = markdown.replace(url, local_ref)
+            if local_ref_map is not None:
+                local_ref_map[url] = local_ref
             if url.startswith("https://"):
-                markdown = markdown.replace("http://" + url[len("https://"):], local_ref)
+                http_variant = "http://" + url[len("https://"):]
+                markdown = markdown.replace(http_variant, local_ref)
+                if local_ref_map is not None:
+                    local_ref_map[http_variant] = local_ref
             success[kind] += 1
             if progress_callback:
                 progress_callback({**progress, "status": "succeeded"})
@@ -1024,6 +1131,18 @@ def localize_resources(
                 progress_callback({**progress, "status": "failed", "error": error})
             if not keep_remote:
                 markdown = markdown.replace(url, "")
+                if local_ref_map is not None:
+                    local_ref_map[url] = ""
+                if url.startswith("https://"):
+                    http_variant = "http://" + url[len("https://"):]
+                    markdown = markdown.replace(http_variant, "")
+                    if local_ref_map is not None:
+                        local_ref_map[http_variant] = ""
+                elif url.startswith("http://"):
+                    https_variant = "https://" + url[len("http://"):]
+                    markdown = markdown.replace(https_variant, "")
+                    if local_ref_map is not None:
+                        local_ref_map[https_variant] = ""
     return markdown, success, failures
 
 
@@ -1035,7 +1154,10 @@ def build_doc_paths(
     toc: list[dict[str, Any]],
     output: Path,
     selected_doc_ids: set[str] | None = None,
+    *,
+    export_format: str = "markdown",
 ) -> tuple[dict[str, Path], dict[str, Path]]:
+    ext = ".xlsx" if normalize_export_format(export_format) == "excel" else ".md"
     children: dict[str, list[dict[str, Any]]] = {}
     by_uuid: dict[str, dict[str, Any]] = {}
     index_in_parent: dict[str, int] = {}
@@ -1084,16 +1206,127 @@ def build_doc_paths(
             continue
         parent_dir = ensure_container(item.get("parent_uuid") or "ROOT")
         index = index_in_parent.get(item["uuid"], fallback_index)
-        doc_paths[key] = parent_dir / f"{pad(index)}-{sanitize_filename(item.get('title') or '未命名')}.md"
+        doc_paths[key] = parent_dir / f"{pad(index)}-{sanitize_filename(item.get('title') or '未命名')}{ext}"
     return doc_paths, containers
 
 
-def scan_exported_docs(output: Path) -> dict[str, Path]:
+def _export_index_path(output: Path) -> Path:
+    return output / EXPORT_INDEX_FILE
+
+
+def _load_export_index(output: Path) -> dict[str, Any]:
+    path = _export_index_path(output)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {"version": EXPORT_INDEX_VERSION, "formats": {}}
+    if not isinstance(raw, dict) or raw.get("version") != EXPORT_INDEX_VERSION:
+        return {"version": EXPORT_INDEX_VERSION, "formats": {}}
+    formats = raw.get("formats")
+    if not isinstance(formats, dict):
+        formats = {}
+    cleaned_formats: dict[str, dict[str, Any]] = {}
+    for fmt_key, entries in formats.items():
+        if isinstance(fmt_key, str) and isinstance(entries, dict):
+            cleaned_formats[fmt_key] = dict(entries)
+    return {"version": EXPORT_INDEX_VERSION, "formats": cleaned_formats}
+
+
+def _write_export_index(output: Path, index_data: dict[str, Any]) -> None:
+    path = _export_index_path(output)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix="yuque-export-index-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(index_data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+def _resolve_indexed_doc_path(output_root: Path, raw_path: Any, expected_ext: str) -> Path | None:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        candidate = (output_root / raw_path).resolve()
+        candidate.relative_to(output_root)
+    except (OSError, ValueError):
+        return None
+    if candidate.suffix.lower() != expected_ext or not candidate.is_file():
+        return None
+    return candidate
+
+
+def record_exported_doc(
+    output: Path,
+    *,
+    export_format: str,
+    doc_id: str,
+    doc_path: Path,
+    title: str = "",
+    slug: str = "",
+) -> None:
+    clean_id = str(doc_id or "").strip()
+    if not clean_id:
+        return
+    fmt = normalize_export_format(export_format)
+    output_root = output.resolve()
+    resolved_path = doc_path.resolve()
+    try:
+        rel_path = resolved_path.relative_to(output_root).as_posix()
+    except ValueError:
+        return
+    index_data = _load_export_index(output_root)
+    formats = index_data.setdefault("formats", {})
+    fmt_entries = formats.setdefault(fmt, {})
+    fmt_entries[clean_id] = {
+        "docId": clean_id,
+        "path": rel_path,
+        "title": str(title or ""),
+        "slug": str(slug or ""),
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    _write_export_index(output_root, index_data)
+
+
+def scan_exported_docs(output: Path, *, export_format: str = "markdown") -> dict[str, Path]:
     exported: dict[str, Path] = {}
     if not output.exists():
         return exported
+    output_root = output.resolve()
+    fmt = normalize_export_format(export_format)
+    expected_ext = ".xlsx" if fmt == "excel" else ".md"
+
+    index_data = _load_export_index(output_root)
+    fmt_entries = (index_data.get("formats") or {}).get(fmt) or {}
+    if isinstance(fmt_entries, dict):
+        for raw_doc_id, entry in fmt_entries.items():
+            doc_id = str(raw_doc_id or "").strip()
+            if not doc_id:
+                continue
+            raw_path = entry.get("path") if isinstance(entry, dict) else entry
+            resolved = _resolve_indexed_doc_path(output_root, raw_path, expected_ext)
+            if resolved is not None:
+                exported[doc_id] = resolved
+
+    if fmt == "excel":
+        for xlsx_file in output.rglob("*.xlsx"):
+            if EXPORT_INDEX_FILE.parts[0] in xlsx_file.relative_to(output).parts:
+                continue
+            doc_id = read_xlsx_custom_properties(xlsx_file).get("yuque_doc_id")
+            if doc_id:
+                exported[str(doc_id).strip()] = xlsx_file
+        return exported
     pattern = re.compile(r"语雀文档ID:\s*(\d+)")
     for md_file in output.rglob("*.md"):
+        if EXPORT_INDEX_FILE.parts[0] in md_file.relative_to(output).parts:
+            continue
         try:
             text = md_file.read_text(encoding="utf-8", errors="ignore")
         except Exception:
@@ -1178,14 +1411,15 @@ def export_book(args: argparse.Namespace) -> dict[str, Any]:
             preserve_legacy=bool(getattr(args, "incremental", False) or getattr(args, "resume", False) or getattr(args, "retry_failed", False)),
             fallback="语雀知识库",
         )
+        export_format = normalize_export_format(getattr(args, "export_format", "markdown"))
         selected_doc_ids = set(getattr(args, "selected_doc_ids", None) or [])
         docs = require_selected_docs(
             select_export_docs(toc, selected_doc_ids),
             selected_doc_ids,
             has_exportable_docs=any(item.get("type") == "DOC" for item in toc),
         )
-        doc_paths, _ = build_doc_paths(toc, output, selected_doc_ids or None)
-        existing = scan_exported_docs(output)
+        doc_paths, _ = build_doc_paths(toc, output, selected_doc_ids or None, export_format=export_format)
+        existing = scan_exported_docs(output, export_format=export_format)
         for doc_id, old_path in existing.items():
             doc_paths[doc_id] = old_path
 
@@ -1257,12 +1491,6 @@ def export_book(args: argparse.Namespace) -> dict[str, Any]:
                     doc={"id": key, "title": doc.get("title") or "", "index": index, "path": str(md_path), **direct_document_reference(source_url, document_id=key)},
                 )
                 result = fetch_doc_markdown(cdp, int(book["id"]), doc, args)
-                markdown = result.get("markdown") or f"# {doc.get('title') or '未命名'}\n"
-                if getattr(args, "include_source", True):
-                    markdown += (
-                        f"\n---\n\n来源: {source_url}\n"
-                        f"语雀文档ID: {key}\n"
-                    )
                 resources = normalize_resources(result.get("resources") or [], result.get("images") or [])
 
                 def emit_resource_progress(progress: dict[str, Any]) -> None:
@@ -1298,29 +1526,94 @@ def export_book(args: argparse.Namespace) -> dict[str, Any]:
                         error={"message": progress.get("error", "")} if status == "failed" else None,
                     )
 
-                markdown, resource_counts, resource_errors = localize_resources(
-                    markdown,
-                    resources,
-                    md_path,
-                    args.download_timeout,
-                    args.keep_remote_images,
-                    auth_cookies,
-                    args.download_attachments,
-                    source_url,
-                    args,
-                    emit_resource_progress,
+                resource_map: dict[str, str] = {}
+                if export_format == "excel":
+                    _, resource_counts, resource_errors = localize_resources(
+                        "",
+                        resources,
+                        md_path,
+                        args.download_timeout,
+                        args.keep_remote_images,
+                        auth_cookies,
+                        args.download_attachments,
+                        source_url,
+                        args,
+                        emit_resource_progress,
+                        local_ref_map=resource_map,
+                    )
+                    image_success += resource_counts.get("image", 0)
+                    attachment_success += resource_counts.get("attachment", 0)
+                    if resource_errors:
+                        resource_failures.append({
+                            "document": doc.get("title"),
+                            "path": str(md_path),
+                            "failures": resource_errors,
+                            **direct_document_reference(source_url, document_id=key),
+                        })
+                    doc_title = str((result.get("data") or {}).get("title") or doc.get("title") or "未命名")
+                    doc_comments = result.get("comments") if isinstance(result.get("comments"), list) else []
+                    try:
+                        if result.get("isLakeSheet") or is_lakesheet_document(result.get("data") or {}):
+                            xlsx_bytes = lakesheet_content_to_xlsx_bytes(
+                                result.get("sheetContent"),
+                                doc_title,
+                                doc_id=key,
+                                source_url=source_url,
+                                include_source=bool(getattr(args, "include_source", True)),
+                                comments=doc_comments,
+                            )
+                        else:
+                            xlsx_bytes = lake_html_to_xlsx_bytes(
+                                str(result.get("rawContent") or ""),
+                                doc_title,
+                                doc_id=key,
+                                source_url=source_url,
+                                include_source=bool(getattr(args, "include_source", True)),
+                                comments=doc_comments,
+                                resource_map=resource_map,
+                            )
+                    except ValueError as exc:
+                        raise ExportError(str(exc)) from exc
+                    md_path.parent.mkdir(parents=True, exist_ok=True)
+                    md_path.write_bytes(xlsx_bytes)
+                else:
+                    markdown = result.get("markdown") or f"# {doc.get('title') or '未命名'}\n"
+                    if getattr(args, "include_source", True):
+                        markdown += (
+                            f"\n---\n\n来源: {source_url}\n"
+                            f"语雀文档ID: {key}\n"
+                        )
+                    markdown, resource_counts, resource_errors = localize_resources(
+                        markdown,
+                        resources,
+                        md_path,
+                        args.download_timeout,
+                        args.keep_remote_images,
+                        auth_cookies,
+                        args.download_attachments,
+                        source_url,
+                        args,
+                        emit_resource_progress,
+                    )
+                    image_success += resource_counts.get("image", 0)
+                    attachment_success += resource_counts.get("attachment", 0)
+                    if resource_errors:
+                        resource_failures.append({
+                            "document": doc.get("title"),
+                            "path": str(md_path),
+                            "failures": resource_errors,
+                            **direct_document_reference(source_url, document_id=key),
+                        })
+                    md_path.parent.mkdir(parents=True, exist_ok=True)
+                    md_path.write_text(markdown, encoding="utf-8")
+                record_exported_doc(
+                    output,
+                    export_format=export_format,
+                    doc_id=key,
+                    doc_path=md_path,
+                    title=str((result.get("data") or {}).get("title") or doc.get("title") or ""),
+                    slug=str(doc.get("url") or ""),
                 )
-                image_success += resource_counts.get("image", 0)
-                attachment_success += resource_counts.get("attachment", 0)
-                if resource_errors:
-                    resource_failures.append({
-                        "document": doc.get("title"),
-                        "path": str(md_path),
-                        "failures": resource_errors,
-                        **direct_document_reference(source_url, document_id=key),
-                    })
-                md_path.parent.mkdir(parents=True, exist_ok=True)
-                md_path.write_text(markdown, encoding="utf-8")
                 if checkpoint:
                     if resource_errors:
                         checkpoint.fail_item(item_key, f"{len(resource_errors)} 个图片或附件下载失败")
@@ -1376,6 +1669,7 @@ def export_book(args: argparse.Namespace) -> dict[str, Any]:
         write_index(output, book, toc, doc_paths, selected_doc_ids or None)
         report = {
             "provider": "yuque",
+            "exportFormat": export_format,
             "book": book,
             "bookUrl": book_url,
             "output": str(output),
@@ -1602,6 +1896,7 @@ def run_gui() -> int:
             request_jitter=max(0.0, float(request_jitter_var.get().strip() or "0.4")),
             keep_remote_images=True,
             download_attachments=download_attachments_var.get(),
+            export_format="markdown",
             close_started_chrome=close_chrome_var.get(),
             stop_event=None,
             log_callback=log,
@@ -1922,8 +2217,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--progress-every", type=int, default=20, help="Print progress after N documents")
     parser.add_argument("--request-delay", type=float, default=0.8, help="Fixed seconds to wait before each document/API request")
     parser.add_argument("--request-jitter", type=float, default=0.4, help="Extra random seconds added before each document/API request")
-    parser.add_argument("--include-source", dest="include_source", action="store_true", default=True, help="Append source links and document identifiers to exported Markdown")
-    parser.add_argument("--no-source", dest="include_source", action="store_false", help="Do not append source links or document identifiers to exported Markdown")
+    parser.add_argument("--include-source", dest="include_source", action="store_true", default=True, help="Append source links and document identifiers to exported documents")
+    parser.add_argument("--no-source", dest="include_source", action="store_false", help="Do not append source links or document identifiers to exported documents")
+    parser.add_argument(
+        "--export-format",
+        choices=EXPORT_FORMATS,
+        default="markdown",
+        help="Export format: markdown (default) or excel (.xlsx with annotations, marks, colors and styles)",
+    )
     parser.add_argument("--keep-remote-images", action="store_true", default=True, help="Keep remote image URLs when download fails")
     parser.add_argument("--drop-failed-images", dest="keep_remote_images", action="store_false", help="Remove image URL when download fails")
     parser.add_argument("--download-attachments", action="store_true", default=True, help="Download Yuque file attachments locally")
@@ -1974,6 +2275,7 @@ def main(argv: list[str]) -> int:
         keys = (
             "cookieCount",
             "authFile",
+            "exportFormat",
             "totalDocs",
             "exportedDocs",
             "skippedDocs",

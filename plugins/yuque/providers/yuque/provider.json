@@ -5,7 +5,7 @@
   "name": "语雀",
   "title": "语雀任意知识库导出",
   "navLabel": "语雀导出",
-  "description": "读取语雀知识库目录，导出 Markdown、图片和附件并保留层级。",
+  "description": "读取语雀知识库目录，支持导出 Markdown 或 Excel 表格（.xlsx，保留标注、标记、字体颜色、背景颜色与格式设置），同时保留层级、图片和附件。",
   "type": "automation",
   "group": "export",
   "trustLevel": "official",
@@ -19,6 +19,18 @@
   "fields": [
     { "name": "book_url", "label": "语雀知识库 URL", "type": "text", "arg": "--book-url", "required": true, "history": "url", "actions": ["login", "scan", "export"] },
     { "name": "output", "label": "导出根目录", "type": "directory", "arg": "--output", "required": true, "history": "path", "actions": ["export"] },
+    {
+      "name": "export_format",
+      "label": "导出类型",
+      "type": "select",
+      "arg": "--export-format",
+      "default": "markdown",
+      "options": [
+        { "value": "markdown", "label": "Markdown（.md，默认）" },
+        { "value": "excel", "label": "Excel 表格（.xlsx，保留标注/标记/颜色/样式）" }
+      ],
+      "actions": ["export"]
+    },
     { "name": "auto_output_folder", "label": "按来源自动创建子文件夹", "type": "checkbox", "arg": "--auto-output-folder", "falseArg": "--flat-output", "default": true, "actions": ["export"] },
     { "name": "include_source", "label": "显示来源链接", "type": "checkbox", "arg": "--include-source", "falseArg": "--no-source", "default": true, "actions": ["export"] },
     { "name": "incremental_notice", "type": "notice", "advanced": true, "actions": ["export"], "markdown": "若此前导出后又在语雀里新上传了附件或图片：取消勾选「增量导出」全量重导，或勾选「更新已有文档」。`attachments/`、`assets/` 目录会在下载成功时自动创建，无需手动建。" },

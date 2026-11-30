@@ -7793,6 +7793,10 @@ function buildExportArgs(toolId, options = {}) {
   }
 
   if (toolId === 'yuque') {
+    const exportFormat = document.getElementById('yuque-export-format')?.value;
+    if (!forScan && exportFormat && exportFormat !== 'markdown') {
+      args.push('--export-format', exportFormat);
+    }
     const downloadAttachments = document.getElementById('yuque-download-attachments');
     if (!forScan && downloadAttachments && !downloadAttachments.checked) {
       args.push('--skip-attachments');
